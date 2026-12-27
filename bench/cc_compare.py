@@ -9,7 +9,10 @@ Per method and group (all, English, other languages, each script, small language
   short %      characters in lines of < 5 words without sentence-final punctuation (menus, link lists)
   off_lang %   characters in lines (>= 20 letters) that GlotLID labels with another language than the page
   ms/page      CPU time of the extractor alone (one core)
-The page language is GlotLID's label on the union of all methods' text, so every method is judged on the same pages.
+Methods: Resiliparse (main_content=True), Trafilatura with FineWeb-2 settings (favor_precision), elek, elek_site
+(batch with site repeats), elek_lean (listings=False, tables=False).
+The page language is GlotLID's best natural-language label (zxx_* skipped) on the union of all methods' text,
+so every method is judged on the same pages and code, tables and other zxx lines count as off-language.
 """
 import argparse, collections, json, os, re, time
 from multiprocessing import Pool
@@ -53,7 +56,8 @@ def other(item):
     t2 = time.process_time()
     e = elek.extract(body)
     t3 = time.process_time()
-    return rid, r, tr, e, t1 - t0, t2 - t1, t3 - t2
+    el = elek.extract(body, listings=False, tables=False)
+    return rid, r, tr, e, el, t1 - t0, t2 - t1, t3 - t2
 
 
 def lines(t):
@@ -87,19 +91,23 @@ def main():
     wall = time.time() - t
     print("elek batch (site repeats) %.1f s wall on %d threads: %.0f pages/s" % (wall, a.procs, len(items) / wall), flush=True)
 
-    M = ["resiliparse", "trafilatura", "elek", "elek_site"]
+    M = ["resiliparse", "trafilatura", "elek", "elek_site", "elek_lean"]
     pages = []
-    for (rid, r, tr, e, tr_t, tt_t, te_t), es in zip(res, batch):
-        pages.append({"id": rid, "text": {"resiliparse": r, "trafilatura": tr, "elek": e, "elek_site": es},
+    for (rid, r, tr, e, el, tr_t, tt_t, te_t), es in zip(res, batch):
+        pages.append({"id": rid, "text": {"resiliparse": r, "trafilatura": tr, "elek": e, "elek_site": es, "elek_lean": el},
                       "time": {"resiliparse": tr_t, "trafilatura": tt_t, "elek": te_t}})
     del items, res
 
     model = fasttext.load_model(a.model)
     # page language from the union of all texts
     union = [" ".join(dict.fromkeys(l for m in M for l in lines(p["text"][m]))) for p in pages]
-    lab = model.predict([u[:5000] for u in union], k=1, threads=a.procs)[0]
+    # page language = best natural-language label (zxx_* skipped), so code-like text never sets it
+    lab = model.predict([u[:5000] for u in union], k=10, threads=a.procs)[0]
     for p, l, u in zip(pages, lab, union):
-        p["lang"] = l[0][9:] if letters(u) >= 20 and l else None
+        ls = [x[9:] for x in l]
+        nat = [x for x in ls if not x.startswith("zxx_")]
+        p["lang"] = nat[0] if letters(u) >= 20 and nat else None
+        p["zxx_page"] = bool(ls) and ls[0].startswith("zxx_")
 
     rep = {}
     for m in M:
@@ -133,6 +141,7 @@ def main():
     groups["eng_Latn"] = [p for p in pages if p["lang"] == "eng_Latn"]
     groups["non-eng"] = [p for p in pages if p["lang"] and p["lang"] != "eng_Latn"]
     groups["small (not top %d)" % a.top] = [p for p in pages if p["lang"] and p["lang"] not in big]
+    groups["zxx pages (code, tables, data)"] = [p for p in pages if p["lang"] and p["zxx_page"]]
     for s, _ in collections.Counter(script_of(p["lang"]) for p in groups["all"]).most_common(10):
         groups["script " + s] = [p for p in groups["all"] if script_of(p["lang"]) == s]
 

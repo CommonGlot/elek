@@ -15,6 +15,8 @@ Main-text extraction from web pages, for every language.
   The same rules apply to every language.
 - Length is counted per character for scripts written without spaces (Chinese, Japanese, Thai, Khmer and others).
 - Context: short lines between good paragraphs are kept, as are headings before good text.
+- Listing pages (job boards, catalogues) keep their list; data tables become one line per row (`a | b | c`).
+  Both can be turned off (`listings=False`, `tables=False`).
 - Site repeats: in a batch, short blocks found on many pages of the same host are dropped.
 - Fallbacks for pages that would come out empty: short blocks, then hidden text (pages filled by scripts),
   then long link blocks (index pages of blogs and news sites).
@@ -36,6 +38,7 @@ pip install .
 import elek
 
 text = elek.extract(html)  # str, or bytes in any encoding
+text = elek.extract(html, listings=False, tables=False)  # leaner text for corpora
 texts = elek.extract_batch(pages, urls=urls, threads=16, site_repeats=3)
 for record_id, url, title, text in elek.extract_warc("file.warc.gz", threads=16):
     ...
@@ -44,39 +47,41 @@ for record_id, url, title, text in elek.extract_warc("file.warc.gz", threads=16)
 Command line (JSON lines out):
 
 ```
-elek --threads 16 --site-repeats 3 file.warc.gz > out.jsonl
+elek --threads 16 --site-repeats 3 [--no-listings] [--no-tables] file.warc.gz > out.jsonl
 ```
 
 ## Benchmarks
 
-Versions: elek 0.1.0, Resiliparse 0.15.2 (`main_content=True`), Trafilatura 2.0.0 (default settings,
-and "FineWeb-2" = `favor_precision=True`). Time is CPU per page on one core.
+Versions: elek 0.1.0, Resiliparse 0.15.2 (`main_content=True`), Trafilatura 2.0.0.
+Time is CPU per page on one core.
 
 [WCXB](https://huggingface.co/datasets/murrough-foley/web-content-extraction-benchmark), word F1 with the benchmark's
-own `evaluate.py` (`bench/wcxb.py`):
+own `evaluate.py` (`bench/wcxb.py`), default settings of each tool:
 
-| | test F1 | dev F1 | boilerplate kept (test) | ms/page |
-|---|---|---|---|---|
-| elek | 0.821 | 0.780 | 0.070 | 3–4 |
-| Resiliparse | 0.791 | 0.771 | 0.184 | 7–8 |
-| Trafilatura | 0.819 | 0.776 | 0.065 | 109–123 |
-| Trafilatura, FineWeb-2 | 0.783 | 0.749 | 0.049 | 107–119 |
+| | test F1 | dev F1 | ms/page |
+|---|---|---|---|
+| elek | 0.847 | 0.806 | 3–4 |
+| Trafilatura | 0.819 | 0.776 | 102–125 |
+| Resiliparse | 0.791 | 0.771 | 7–8 |
 
-- elek is weaker on listing, collection and documentation pages, and stronger on forum, product and service pages.
+- elek is ahead on forum, listing, collection, product and service pages, and behind on articles and documentation.
 
-Common Crawl (`bench/cc_compare.py`): 4 WARC files of CC-MAIN-2026-51, 90,453 HTML pages, language by GlotLID v4.
+Common Crawl (`bench/cc_compare.py`): 4 WARC files of CC-MAIN-2026-51, 90,463 HTML pages.
 Shares of extracted characters: "short" = lines under 5 words without a sentence end (menus, link lists),
-"off-lang" = lines of 20+ letters that GlotLID labels with another language than the page.
+"off-lang" = lines of 20+ letters that GlotLID v4 does not label with the page's language (code, tables and other
+`zxx` lines included). The page language is GlotLID's best natural-language label on the text of all methods.
 
-| | empty % | short % | off-lang % | repeated lines % |
+| | empty % | chars/page | short % | off-lang % |
 |---|---|---|---|---|
-| elek | 4.4 | 3.2 | 6.0 | 2.0 |
-| Resiliparse | 2.4 | 11.6 | 7.4 | 3.7 |
-| Trafilatura | 7.6 | 5.4 | 6.3 | 2.3 |
+| elek | 4.2 | 2961 | 5.2 | 8.4 |
+| elek, `listings=False, tables=False` | 4.4 | 2678 | 3.2 | 7.2 |
+| Resiliparse | 2.4 | 3360 | 11.6 | 8.1 |
+| Trafilatura, FineWeb-2 settings (`favor_precision=True`) | 7.6 | 2556 | 5.4 | 9.3 |
 
-- Pages in languages outside the top 30: elek 6.5 / 7.0 / 13.3 (empty / short / off-lang), Trafilatura 9.7 / 9.3 / 12.5.
-- Pages that are mostly code are a weak point: 31% off-lang for elek, 12% for Trafilatura.
-- Batch speed: about 2,500–3,000 pages per second with 90 threads on a 48-core machine.
+- For text corpora, `listings=False, tables=False` gives the cleanest text.
+- Pages in languages outside the top 30 (lean settings): 6.3% empty, 3.5% short, 14.3% off-lang;
+  Trafilatura 9.4%, 5.6%, 13.9%.
+- Batch speed: about 3,000 pages per second with 90 threads on a 48-core machine.
 
 ## Credits
 

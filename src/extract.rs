@@ -37,6 +37,11 @@ pub struct Block {
     pub boil_anc: Vec<u32>,
     /// inside a hidden element (display:none, aria-hidden, ...)
     pub hidden: bool,
+    /// innermost table row and table (0 = none)
+    pub row: u32,
+    pub table: u32,
+    /// the joined cells of one table row
+    pub cells: bool,
     /// class before context (for debugging)
     pub base: Class,
     pub class: Class,
@@ -58,11 +63,15 @@ pub struct Options {
     pub max_link_density: f32,
     /// boilerplate-marked blocks shorter than this are bad
     pub boiler_units: f32,
+    /// keep the list on pages whose content is a list of links (job boards, catalogues, link pages)
+    pub listings: bool,
+    /// keep data tables in the content area, one line per row with cells joined by " | "
+    pub tables: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { good_units: 20.0, short_units: 7.0, max_link_density: 0.5, boiler_units: 40.0 }
+        Options { good_units: 20.0, short_units: 7.0, max_link_density: 0.5, boiler_units: 40.0, listings: true, tables: true }
     }
 }
 
@@ -165,6 +174,7 @@ struct Depth {
 }
 
 struct Frame {
+    rt: u8,
     block: bool,
     boiler: bool,
     main: bool,
@@ -175,7 +185,7 @@ struct Frame {
     bidx: Option<u32>,
 }
 
-fn flush(cur: &mut Cur, d: &Depth, boil: &[u32], out: &mut Vec<Block>) {
+fn flush(cur: &mut Cur, d: &Depth, boil: &[u32], rt: (u32, u32), out: &mut Vec<Block>) {
     let t = cur.text.trim();
     if !t.is_empty() {
         let text: String = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
@@ -191,6 +201,9 @@ fn flush(cur: &mut Cur, d: &Depth, boil: &[u32], out: &mut Vec<Block>) {
             pre: d.pre > 0,
             boil_anc: boil.to_vec(),
             hidden: d.hidden > 0,
+            row: rt.0,
+            table: rt.1,
+            cells: false,
             base: Class::Bad,
             class: Class::Bad,
         });
@@ -212,6 +225,8 @@ pub fn page(html: &str, opt: &Options) -> Page {
     let mut stack: Vec<Frame> = Vec::with_capacity(64);
     let mut boil_open: Vec<u32> = Vec::new();
     let mut n_boil: u32 = 0;
+    let (mut rows, mut tables): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+    let mut n_rt: u32 = 0;
     for e in ev.iter() {
         match e {
             Ev::Title(t) => p.title = String::from_utf8_lossy(t).split_whitespace().collect::<Vec<_>>().join(" "),
@@ -219,12 +234,12 @@ pub fn page(html: &str, opt: &Options) -> Page {
                 if tag == b"br" {
                     cur.text.push('\n');
                     cur.space = false;
-                    stack.push(Frame { block: false, boiler: false, main: false, heading: false, pre: false, hidden: false, link: false, bidx: None });
+                    stack.push(Frame { rt: 0, block: false, boiler: false, main: false, heading: false, pre: false, hidden: false, link: false, bidx: None });
                     continue;
                 }
                 let block = in_list(tag, BLOCK_TAGS);
                 if block {
-                    flush(&mut cur, &d, &boil_open, &mut p.blocks);
+                    flush(&mut cur, &d, &boil_open, (rows.last().copied().unwrap_or(0), tables.last().copied().unwrap_or(0)), &mut p.blocks);
                 }
                 let is_main = tag == b"main" || tag == b"article" || role == b"main" || role == b"article";
                 let header = tag == b"header" || words_hit(class, &["header"]) || words_hit(id, &["header"]);
@@ -243,7 +258,12 @@ pub fn page(html: &str, opt: &Options) -> Page {
                 } else {
                     None
                 };
-                let f = Frame { block, boiler, main: is_main, heading, pre, hidden, link, bidx };
+                let rt = if tag == b"tr" { 1 } else if tag == b"table" { 2 } else { 0 };
+                if rt > 0 {
+                    n_rt += 1;
+                    if rt == 1 { rows.push(n_rt) } else { tables.push(n_rt); rows.push(0) }
+                }
+                let f = Frame { rt, block, boiler, main: is_main, heading, pre, hidden, link, bidx };
                 if f.boiler { d.boiler += 1 }
                 if f.main { d.main += 1 }
                 if f.heading { d.heading += 1 }
@@ -255,10 +275,16 @@ pub fn page(html: &str, opt: &Options) -> Page {
             Ev::Close => {
                 if let Some(f) = stack.pop() {
                     if f.block {
-                        flush(&mut cur, &d, &boil_open, &mut p.blocks);
+                        flush(&mut cur, &d, &boil_open, (rows.last().copied().unwrap_or(0), tables.last().copied().unwrap_or(0)), &mut p.blocks);
                     }
                     if f.bidx.is_some() {
                         boil_open.pop();
+                    }
+                    if f.rt > 0 {
+                        rows.pop();
+                        if f.rt == 2 {
+                            tables.pop();
+                        }
                     }
                     if f.boiler { d.boiler -= 1 }
                     if f.main { d.main -= 1 }
@@ -296,8 +322,11 @@ pub fn page(html: &str, opt: &Options) -> Page {
             }
         }
     }
-    flush(&mut cur, &d, &boil_open, &mut p.blocks);
+    flush(&mut cur, &d, &boil_open, (rows.last().copied().unwrap_or(0), tables.last().copied().unwrap_or(0)), &mut p.blocks);
     unwrap_boiler(&mut p.blocks, n_boil as usize, opt);
+    if opt.tables {
+        merge_rows(&mut p.blocks, opt);
+    }
     classify(&mut p.blocks, opt, false);
     // pages that show their text only after scripts run: hidden text, if nothing visible is left
     if !p.blocks.iter().any(|b| b.class == Class::Good) && p.blocks.iter().any(|b| b.hidden) {
@@ -308,7 +337,7 @@ pub fn page(html: &str, opt: &Options) -> Page {
 
 /// A boilerplate-marked element that holds a large share of the page's long text is a page wrapper
 /// (e.g. class "has-sidebar" on the whole layout), not boilerplate: its mark is ignored.
-fn unwrap_boiler(blocks: &mut [Block], n: usize, o: &Options) {
+fn unwrap_boiler(blocks: &mut [Block], n: usize, _o: &Options) {
     if n == 0 {
         return;
     }
@@ -324,6 +353,36 @@ fn unwrap_boiler(blocks: &mut [Block], n: usize, o: &Options) {
     for b in blocks.iter_mut() {
         b.boiler = b.boil_anc.iter().any(|&i| !wrapper[i as usize]);
     }
+}
+
+/// The cells of a table row become one block ("a | b | c") when every cell is short and one line:
+/// data tables. Rows of layout tables hold long blocks and stay as they are.
+fn merge_rows(blocks: &mut Vec<Block>, o: &Options) {
+    let mut out: Vec<Block> = Vec::with_capacity(blocks.len());
+    let mut i = 0;
+    while i < blocks.len() {
+        let r = blocks[i].row;
+        let mut j = i + 1;
+        while r != 0 && j < blocks.len() && blocks[j].row == r {
+            j += 1;
+        }
+        let g = &blocks[i..j];
+        if r != 0 && g.len() >= 2 && g.iter().all(|b| b.units < o.good_units && !b.text.contains('\n') && !b.heading) {
+            let mut m = g[0].clone();
+            m.text = g.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" | ");
+            m.chars = g.iter().map(|b| b.chars).sum();
+            m.link_chars = g.iter().map(|b| b.link_chars).sum();
+            m.units = g.iter().map(|b| b.units).sum();
+            m.boiler = g.iter().any(|b| b.boiler);
+            m.hidden = g.iter().all(|b| b.hidden);
+            m.cells = true;
+            out.push(m);
+        } else {
+            out.extend(g.iter().cloned());
+        }
+        i = j;
+    }
+    *blocks = out;
 }
 
 fn classify(blocks: &mut [Block], o: &Options, show_hidden: bool) {
@@ -373,6 +432,25 @@ fn classify(blocks: &mut [Block], o: &Options, show_hidden: bool) {
             c => c,
         };
     }
+    // 2b. data tables in the content area: rows of a table with at least 3 rows, few links, enough text
+    if o.tables {
+        let has_main = blocks.iter().any(|b| b.main);
+        let mut agg: HashMap<u32, (usize, usize, usize, f32, bool)> = HashMap::new();
+        for b in blocks.iter().filter(|b| b.cells) {
+            let e = agg.entry(b.table).or_insert((0, 0, 0, 0.0, true));
+            e.0 += 1;
+            e.1 += b.chars;
+            e.2 += b.link_chars;
+            e.3 += b.units;
+            e.4 &= !b.boiler && (b.main || !has_main) && (!b.hidden || show_hidden);
+        }
+        for b in blocks.iter_mut().filter(|b| b.cells && has_letters(&b.text)) {
+            let (n, c, l, u, ok) = agg[&b.table];
+            if ok && n >= 3 && u >= 20.0 && (l as f32) <= 0.5 * c as f32 && (b.link_chars as f32) <= 0.5 * b.chars as f32 {
+                b.class = Class::Good;
+            }
+        }
+    }
     // 3. main region
     let good_chars: usize = blocks.iter().filter(|b| b.class == Class::Good).map(|b| b.chars).sum();
     let main_chars: usize = blocks.iter().filter(|b| b.class == Class::Good && b.main).map(|b| b.chars).sum();
@@ -381,6 +459,30 @@ fn classify(blocks: &mut [Block], o: &Options, show_hidden: bool) {
             if b.class == Class::Good && !b.main && b.units < o.boiler_units {
                 b.class = Class::Bad;
             }
+        }
+    }
+    // 3b. listing pages: little good text next to a long list of entries in the content area
+    // (inside main when the page marks one, else outside boilerplate) -> the list is the content
+    let mut good_chars = good_chars;
+    if o.listings {
+        let has_main = blocks.iter().any(|b| b.main);
+        let g: usize = blocks.iter().filter(|b| b.class == Class::Good).map(|b| b.chars).sum();
+        let cand = |b: &Block| {
+            b.class != Class::Good
+                && !b.boiler
+                && (b.main || !has_main)
+                && (!b.hidden || show_hidden)
+                && b.units >= 2.0
+                && has_letters(&b.text)
+        };
+        let (n, c) = blocks.iter().filter(|b| cand(b)).fold((0usize, 0usize), |(n, c), b| (n + 1, c + b.chars));
+        if n >= 8 && c >= 600 && c >= 3 * g {
+            for b in blocks.iter_mut() {
+                if cand(b) {
+                    b.class = Class::Good;
+                }
+            }
+            good_chars = g + c;
         }
     }
     // 4. never empty: no good block -> the near blocks; none -> the short text blocks, if they add up
@@ -535,6 +637,32 @@ mod tests {
     fn short_page_not_empty() {
         let html = "<body><div>Kuna maneno machache hapa lakini ni maandishi halisi</div></body>";
         assert!(!ex(html).is_empty());
+    }
+
+    #[test]
+    fn data_table_rows_joined() {
+        let mut html = String::from("<body><main><p>Results of the club race on Saturday, sailed in light winds on the bay.</p><table>");
+        for i in 0..5 {
+            html += &format!("<tr><td>{i}</td><td>Boat {i}</td><td>Skipper Name {i}</td><td>01:3{i}:26</td></tr>");
+        }
+        html += "</table></main></body>";
+        let t = ex(&html);
+        assert!(t.contains("1 | Boat 1 | Skipper Name 1 | 01:31:26"), "{t}");
+        let mut o = Options::default();
+        o.tables = false;
+        assert!(!page(&html, &o).text().contains("Boat 1"));
+    }
+
+    #[test]
+    fn listing_page_keeps_its_list() {
+        let mut html = String::from("<body><nav><a href='/'>Home</a> <a href='/jobs'>Jobs</a> <a href='/about'>About</a></nav><main><h1>Remote jobs</h1><ul>");
+        for i in 0..12 {
+            html += &format!("<li><a href='/j{i}'>Senior Rust Developer number {i} for data pipelines</a> <span>Remote, full-time</span></li>");
+        }
+        html += "</ul></main><footer><a href='/terms'>Terms</a></footer></body>";
+        let t = ex(&html);
+        assert!(t.contains("number 11"));
+        assert!(!t.contains("Terms") && !t.contains("About"));
     }
 
     #[test]
