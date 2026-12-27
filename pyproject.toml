@@ -1,0 +1,28 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "elek"
+description = "Fast main-text extraction from web pages, for every language"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+authors = [{ name = "CommonGlot" }]
+keywords = ["html", "boilerplate", "text extraction", "common crawl", "multilingual"]
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Rust",
+  "Programming Language :: Python :: 3",
+  "Topic :: Text Processing :: Markup :: HTML",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/CommonGlot/elek"
+
+[tool.maturin]
+features = ["python"]
+module-name = "elek._elek"
+python-source = "python"
+include = [{ path = "vendor/lexbor/**/*", format = "sdist" }]

@@ -1,0 +1,6 @@
+elek
+Copyright 2026 CommonGlot
+
+This product includes Lexbor (https://github.com/lexbor/lexbor), Apache License 2.0, in vendor/lexbor.
+The block rules draw on ideas from Trafilatura (Apache-2.0), rs-trafilatura (MIT or Apache-2.0),
+Resiliparse (Apache-2.0), jusText (BSD-2-Clause) and Readability (Apache-2.0).
