@@ -20,6 +20,18 @@ def run(args):
     elif name == "trafilatura":
         import trafilatura
         out = trafilatura.extract(html) or ""
+    elif name == "rs_trafilatura":
+        import rs_trafilatura
+        try:
+            out = rs_trafilatura.extract(html).main_content or ""
+        except BaseException:  # Rust panics on some pages
+            out = ""
+    elif name == "atlantic_cc":  # Atlantic-CC extractor (resiliparse-rs fork), as production called it
+        from resiliparse._extract_rs import extract_plain_text
+        try:
+            out = extract_plain_text(html, main_content=True, preserve_formatting="markdown") or ""
+        except BaseException:
+            out = ""
     elif name == "trafilatura_fw2":
         import trafilatura
         out = trafilatura.extract(html, favor_precision=True, include_comments=False, deduplicate=True) or ""

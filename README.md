@@ -3,9 +3,21 @@
 Main-text extraction from web pages, for every language.
 
 - *elek* means "sieve" in Turkish, Persian and Hungarian.
-- It keeps the text of a page and drops menus, footers, cookie notes and link lists.
+- It keeps everything of value on a page: paragraphs, headings, lists, tables, code, math and numbers.
+- It drops menus, footers, cookie dialogs, ads, share buttons, related-post lists and comments.
 - It is built for web-scale corpora in many languages: Common Crawl WARC files in, clean text out.
 - Status: early development, no release yet.
+
+## Output
+
+- Plain text (default): one block per line.
+- Markdown (`markdown=True`): headings as `#`, lists as `-` / `1.` with nesting, tables as `| a | b |`,
+  code blocks in fences with their indentation and language, inline code in backticks, `**bold**`, `*italic*`,
+  quotes as `>`, definition terms in bold.
+- Math becomes TeX in both modes (`$...$`, `$$...$$`), from:
+  - MathML: its TeX annotation or `alttext`, else converted from presentation MathML;
+  - MathJax and KaTeX sources (`<script type="math/tex">`, `\(...\)`, `\[...\]`);
+  - formula images whose alt text is TeX (Wikipedia, WordPress LaTeX, CodeCogs).
 
 ## Design
 
@@ -14,9 +26,19 @@ Main-text extraction from web pages, for every language.
 - Rules without stopword lists: link density, text length, sentence ends, tag, class, id and role hints.
   The same rules apply to every language.
 - Length is counted per character for scripts written without spaces (Chinese, Japanese, Thai, Khmer and others).
-- Context: short lines between good paragraphs are kept, as are headings before good text.
-- Listing pages (job boards, catalogues) keep their list; data tables become one line per row (`a | b | c`).
-  Both can be turned off (`listings=False`, `tables=False`).
+- Content root: the deepest element that holds most of the good text. Short lines inside it are kept
+  (list items, captions, table cells); short lines outside it are dropped.
+- Class names: cookie, consent, newsletter, popup, advert, sponsor and paywall blocks are always dropped.
+  Share, login and search boxes, bylines, "you may also like" lists and similar chrome names are dropped.
+  Page-builder names (`elementor-widget`) and wrapper names do not count as boilerplate; blog post containers
+  (`hentry`, `entry-content`) count as content.
+- Hidden text (`hidden`, `d-none`, `sr-only` and similar) is dropped. `noscript` text is used only when the page
+  is otherwise empty.
+- Listing pages (job boards, catalogues, search results) keep their repeated items.
+- Data tables keep all rows, numbers included. Calendars and layout tables do not count as data.
+- Code blocks are kept when they are not link lists.
+- Comments are dropped when the page has its own text (`comments=True` keeps them).
+- Headings left without text below them are dropped.
 - Site repeats: in a batch, short blocks found on many pages of the same host are dropped.
 - Fallbacks for pages that would come out empty: short blocks, then hidden text (pages filled by scripts),
   then long link blocks (index pages of blogs and news sites).
@@ -37,22 +59,25 @@ pip install .
 ```python
 import elek
 
-text = elek.extract(html)  # str, or bytes in any encoding
-text = elek.extract(html, listings=False, tables=False)  # leaner text for corpora
-texts = elek.extract_batch(pages, urls=urls, threads=16, site_repeats=3)
-for record_id, url, title, text in elek.extract_warc("file.warc.gz", threads=16):
+text = elek.extract(html)                 # str, or bytes in any encoding
+text = elek.extract(html, markdown=True)  # headings, lists, tables, code, math
+texts = elek.extract_batch(pages, urls=urls, threads=16, site_repeats=3, markdown=True)
+for record_id, url, title, text in elek.extract_warc("file.warc.gz", threads=16, markdown=True):
     ...
 ```
+
+- Options: `markdown`, `listings`, `tables`, `comments`.
 
 Command line (JSON lines out):
 
 ```
-elek --threads 16 --site-repeats 3 [--no-listings] [--no-tables] file.warc.gz > out.jsonl
+elek --threads 16 --site-repeats 3 --markdown [--no-listings] [--no-tables] [--comments] file.warc.gz > out.jsonl
 ```
 
 ## Benchmarks
 
-Versions: elek 0.1.0, Resiliparse 0.15.2 (`main_content=True`), Trafilatura 2.0.0.
+Versions: elek 0.1.0, rs-trafilatura 0.1.1, the Atlantic-CC extractor (resiliparse-rs fork, tag `atlantic-cc-v1.0`,
+`main_content=True, preserve_formatting="markdown"`), Resiliparse 0.15.2 (`main_content=True`), Trafilatura 2.0.0.
 Time is CPU per page on one core.
 
 [WCXB](https://huggingface.co/datasets/murrough-foley/web-content-extraction-benchmark), word F1 with the benchmark's
@@ -60,34 +85,40 @@ own `evaluate.py` (`bench/wcxb.py`), default settings of each tool:
 
 | | test F1 | dev F1 | ms/page |
 |---|---|---|---|
-| elek | 0.847 | 0.806 | 3–4 |
+| rs-trafilatura | 0.884 | 0.844 | 36–82 |
+| elek | 0.873 | 0.839 | 3–4 |
+| Atlantic-CC extractor | 0.821 | 0.804 | 9–10 |
 | Trafilatura | 0.819 | 0.776 | 102–125 |
 | Resiliparse | 0.791 | 0.771 | 7–8 |
 
-- elek is ahead on forum, listing, collection, product and service pages, and behind on articles and documentation.
+- rs-trafilatura is ahead on collection and documentation pages. elek is ahead on forum and product pages.
+- rs-trafilatura is by the author of WCXB.
 
-Common Crawl (`bench/cc_compare.py`): 4 WARC files of CC-MAIN-2026-51, 90,463 HTML pages.
-Shares of extracted characters: "short" = lines under 5 words without a sentence end (menus, link lists),
-"off-lang" = lines of 20+ letters that GlotLID v4 does not label with the page's language (code, tables and other
-`zxx` lines included). The page language is GlotLID's best natural-language label on the text of all methods.
+Common Crawl (`bench/cc_compare.py`): 4 WARC files of CC-MAIN-2026-51, 92,382 HTML pages with a page language.
+The page language is GlotLID v4's best natural-language label on the text of all methods.
+Shares of extracted characters: "repeated" = lines found on 3+ pages, "short" = lines under 5 words without a
+sentence end (menus, link lists), "off-lang" = lines of 20+ letters that GlotLID v4 labels with another natural
+language than the page's (code, tables and numbers are kept and not counted).
 
-| | empty % | chars/page | short % | off-lang % |
-|---|---|---|---|---|
-| elek | 4.2 | 2961 | 5.2 | 8.4 |
-| elek, `listings=False, tables=False` | 4.4 | 2678 | 3.2 | 7.2 |
-| Resiliparse | 2.4 | 3360 | 11.6 | 8.1 |
-| Trafilatura, FineWeb-2 settings (`favor_precision=True`) | 7.6 | 2556 | 5.4 | 9.3 |
+| | empty % | chars/page | repeated % | short % | off-lang % | ms/page |
+|---|---|---|---|---|---|---|
+| elek | 5.7 | 3010 | 1.9 | 6.8 | 5.2 | 5.3 |
+| rs-trafilatura | 0.0 | 2847 | 2.8 | 10.5 | 3.9 | 60 |
+| Atlantic-CC extractor | 3.0 | 3722 | 3.7 | 11.0 | 6.6 | 6.2 |
+| Trafilatura, FineWeb-2 settings (`favor_precision=True`) | 9.3 | 2550 | 2.3 | 5.4 | 4.2 | 136 |
+| Resiliparse | 3.8 | 3339 | 3.7 | 11.6 | 5.6 | 5.9 |
 
-- For text corpora, `listings=False, tables=False` gives the cleanest text.
-- Pages in languages outside the top 30 (lean settings): 6.3% empty, 3.5% short, 14.3% off-lang;
-  Trafilatura 9.4%, 5.6%, 13.9%.
-- Batch speed: about 3,000 pages per second with 90 threads on a 48-core machine.
+- Pages in languages outside the top 30 (3,033 pages): elek 9.1% empty, 5.5% short, 11.7% off-lang;
+  rs-trafilatura 0.1%, 10.5%, 12.8%; Atlantic-CC 4.0%, 10.6%, 14.6%; Trafilatura 12.0%, 6.0%, 10.8%.
+- elek returns more empty pages than rs-trafilatura and the Atlantic-CC extractor. Some are pages with only menus.
 
 ## Credits
 
 - elek draws on ideas from [Trafilatura](https://github.com/adbar/trafilatura),
-  [rs-trafilatura](https://github.com/Murrough-Foley/rs-trafilatura), [Resiliparse](https://github.com/chatnoir-eu/chatnoir-resiliparse),
-  [jusText](https://github.com/miso-belica/jusText) and [Readability](https://github.com/mozilla/readability).
+  [rs-trafilatura](https://github.com/Murrough-Foley/rs-trafilatura) (content scoring, repeated items, class-name rules),
+  the [Atlantic-CC extractor](https://github.com/marin-community/atlantic-cc-resiliparse) (chrome class names, Markdown details),
+  [Resiliparse](https://github.com/chatnoir-eu/chatnoir-resiliparse), [jusText](https://github.com/miso-belica/jusText)
+  and [Readability](https://github.com/mozilla/readability).
 - Lexbor is included in `vendor/lexbor` (Apache-2.0).
 
 ## License

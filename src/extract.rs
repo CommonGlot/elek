@@ -23,8 +23,29 @@ pub enum Class {
     Good,
 }
 
+/// What a block is, for Markdown output.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Para,
+    /// h1..h6
+    Heading(u8),
+    /// list item: ordered, number, nesting depth (1 = top)
+    Item(bool, u32, u8),
+    /// code or preformatted text, kept as written
+    Pre,
+    /// term of a definition list (dt)
+    Term,
+}
+
 #[derive(Clone, Debug)]
 pub struct Block {
+    pub kind: Kind,
+    /// blockquote depth
+    pub quote: u8,
+    /// language of a code block, from its class (language-x, lang-x, brush: x)
+    pub lang: String,
+    /// all cells of this (table row) block are header cells
+    pub th: bool,
     pub text: String,
     pub chars: usize,
     pub link_chars: usize,
@@ -37,11 +58,19 @@ pub struct Block {
     pub boil_anc: Vec<u32>,
     /// inside a hidden element (display:none, aria-hidden, ...)
     pub hidden: bool,
+    /// inside never-content boilerplate (cookie dialog, ad, popup, newsletter box)
+    pub strong: bool,
+    /// hidden only until scripts run (hidden attribute, noscript): content that pages defer
+    pub deferred: bool,
     /// innermost table row and table (0 = none)
     pub row: u32,
     pub table: u32,
     /// the joined cells of one table row
     pub cells: bool,
+    /// element that holds the text (index into Page::parents)
+    pub elem: u32,
+    /// inside a comment section
+    pub comment: bool,
     /// class before context (for debugging)
     pub base: Class,
     pub class: Class,
@@ -51,6 +80,8 @@ pub struct Block {
 pub struct Page {
     pub title: String,
     pub blocks: Vec<Block>,
+    /// parent of each element, in document order (0 = the document)
+    pub parents: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -67,11 +98,27 @@ pub struct Options {
     pub listings: bool,
     /// keep data tables in the content area, one line per row with cells joined by " | "
     pub tables: bool,
+    /// find the element that holds most of the good text and keep its shorter blocks too
+    pub content_root: bool,
+    /// share of the good text the content root must hold
+    pub root_share: f32,
+    /// inside the root, blocks with at least this many word units are kept
+    pub root_min_units: f32,
+    /// the root's good text must be at least this share of its visible non-boilerplate text
+    pub root_purity: f32,
+    /// keep comment sections on pages that have their own main text (pages of comments, as forums, keep them anyway)
+    pub comments: bool,
+    /// repeated items are kept when they hold at least this many times the word units of the good blocks
+    pub items_ratio: f32,
+    /// use deferred text (hidden attribute, noscript) when it holds far more good text than the visible page
+    pub hidden_dominant: bool,
+    /// Markdown output: headings, lists, tables, code blocks; inline code in backticks
+    pub markdown: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { good_units: 20.0, short_units: 7.0, max_link_density: 0.5, boiler_units: 40.0, listings: true, tables: true }
+        Options { good_units: 20.0, short_units: 7.0, max_link_density: 0.5, boiler_units: 40.0, listings: true, tables: true, content_root: true, root_share: 0.75, root_min_units: 2.0, root_purity: 0.3, comments: false, items_ratio: 1.0, hidden_dominant: false, markdown: false }
     }
 }
 
@@ -92,9 +139,89 @@ const BOILER_WORDS: &[&str] = &[
 ];
 const BOILER_ROLES: &[&str] =
     &["navigation", "banner", "contentinfo", "complementary", "search", "menu", "menubar", "dialog", "alertdialog", "toolbar"];
+const BOILER_ROLES_MORE: &[&str] = &["alert", "menuitem", "searchbox", "tooltip", "tab", "tablist", "separator"];
 
 fn in_list(s: &[u8], list: &[&str]) -> bool {
     list.iter().any(|w| w.as_bytes() == s)
+}
+
+/// Boilerplate that is never content, whatever its length (cookie and consent dialogs, ads, popups, newsletters).
+const STRONG_WORDS: &[&str] = &[
+    "cookie", "cookies", "consent", "gdpr", "cmp", "newsletter", "popup", "modal", "advert", "advertisement",
+    "adsbygoogle", "sponsor", "sponsored", "paywall",
+];
+/// Class names of CSS frameworks that hide an element (Bootstrap, Tailwind, WordPress and others).
+const HIDE_CLASSES: &[&str] = &[
+    "d-none", "hidden", "hide", "is-hidden", "visually-hidden", "sr-only", "screen-reader-text", "invisible", "u-hidden",
+];
+
+fn class_is(s: &[u8], list: &[&str]) -> bool {
+    s.split(|c| c.is_ascii_whitespace()).filter(|n| !n.is_empty()).any(|n| list.iter().any(|w| eq_ci(n, w)))
+}
+
+const COMMENT_WORDS: &[&str] = &["comment", "comments", "commentlist", "disqus", "respond", "discussion"];
+const SIDEBAR_BEFORE: &[&str] = &["left", "right", "primary", "secondary", "main", "widget", "page", "site"];
+
+fn eq_ci(a: &[u8], b: &str) -> bool {
+    a.eq_ignore_ascii_case(b.as_bytes())
+}
+
+/// Boilerplate words in class or id names, with the false positives of page builders and themes left out
+/// (after rs-trafilatura): "elementor-widget-*" holds content, "sidebar" counts at the start of a name or after
+/// a position word ("left-sidebar"), "ad"/"ads" only at the start of a name ("ad-slot", not "load-ad-wrapper").
+/// Chrome names written as several parts ("share-buttons", "sign-in", "you-may-also-like", "post-meta"):
+/// matched on 2-4 consecutive parts joined, so "post-share-buttons" hits and "designing" does not.
+const BOILER_PHRASES: &[&str] = &[
+    "sharebuttons", "sharebar", "sharelinks", "sharethis", "sharepost", "addthis", "sharedaddy", "sociable", "signin",
+    "signup", "login", "logon", "searchform", "searchbox", "searchbar", "sitefooter", "taglist", "taglinks", "posttags",
+    "catlinks", "metanav", "metalinks", "readnext", "aroundtheweb", "youmaylike", "youmayalsolike",
+    "outbrain", "taboola", "relatedposts", "relatedarticles", "morestories", "editorspicks", "trending", "popularposts",
+    "byline", "vcard", "entrymeta", "postmeta", "entrydate", "postdate", "postfooter", "authorbox", "authorbio",
+    "spinner", "lightbox", "printbutton",
+];
+
+fn phrase_hit(parts: &[&[u8]]) -> bool {
+    for i in 0..parts.len() {
+        let mut j = String::new();
+        for k in i..(i + 4).min(parts.len()) {
+            j.push_str(&String::from_utf8_lossy(parts[k]).to_ascii_lowercase());
+            if BOILER_PHRASES.contains(&j.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Classes of post containers in WordPress, microformats and blog engines: content, whatever else matches
+const CONTENT_CLASSES: &[&str] = &["hentry", "h-entry", "type-post", "entry-content", "post-body", "instapaper_body", "post-content", "article-body"];
+
+fn boiler_hit(s: &[u8]) -> bool {
+    for name in s.split(|c| c.is_ascii_whitespace()).filter(|n| !n.is_empty()) {
+        let parts: Vec<&[u8]> = name.split(|c| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+        if phrase_hit(&parts) {
+            return true;
+        }
+        for (i, t) in parts.iter().enumerate() {
+            if t.len() > 16 || !BOILER_WORDS.iter().any(|w| eq_ci(t, w)) {
+                continue;
+            }
+            let prev = if i > 0 { Some(parts[i - 1]) } else { None };
+            let hit = if eq_ci(t, "widget") || eq_ci(t, "widgets") {
+                !prev.is_some_and(|p| eq_ci(p, "elementor"))
+            } else if eq_ci(t, "sidebar") {
+                i == 0 || prev.is_some_and(|p| SIDEBAR_BEFORE.iter().any(|w| eq_ci(p, w)))
+            } else if eq_ci(t, "ad") || eq_ci(t, "ads") {
+                i == 0
+            } else {
+                true
+            };
+            if hit {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn words_hit(s: &[u8], list: &[&str]) -> bool {
@@ -155,25 +282,38 @@ struct Cur {
     text: String,
     link_chars: usize,
     space: bool,
+    lang: String,
 }
 
 impl Cur {
     fn new() -> Self {
-        Cur { text: String::new(), link_chars: 0, space: false }
+        Cur { text: String::new(), link_chars: 0, space: false, lang: String::new() }
     }
 }
 
 #[derive(Default)]
 struct Depth {
+    strong: u32,
+    th: u32,
+    deferred: u32,
+    comment: u32,
     boiler: u32,
     main: u32,
     heading: u32,
     pre: u32,
     hidden: u32,
     link: u32,
+    skip: u32,
+    quote: u32,
 }
 
 struct Frame {
+    /// 1 = h1..h6, 2 = ul/ol, 3 = th, 4 = inline code
+    mark: u8,
+    strong: bool,
+    eid: u32,
+    deferred: bool,
+    comment: bool,
     rt: u8,
     block: bool,
     boiler: bool,
@@ -182,15 +322,72 @@ struct Frame {
     pre: bool,
     hidden: bool,
     link: bool,
+    skip: bool,
+    quote: bool,
     bidx: Option<u32>,
 }
 
-fn flush(cur: &mut Cur, d: &Depth, boil: &[u32], rt: (u32, u32), out: &mut Vec<Block>) {
-    let t = cur.text.trim();
-    if !t.is_empty() {
-        let text: String = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+/// TeX written in the page (MathJax and KaTeX sources): \(..\) becomes $..$ and \[..\] becomes $$..$$,
+/// the form used for converted MathML, so all math has one notation.
+fn unify_tex(s: String) -> String {
+    if !s.contains("\\(") && !s.contains("\\[") {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    loop {
+        let a = rest.find("\\(");
+        let b = rest.find("\\[");
+        let (i, close, d) = match (a, b) {
+            (Some(x), Some(y)) if y < x => (y, "\\]", "$$"),
+            (Some(x), _) => (x, "\\)", "$"),
+            (None, Some(y)) => (y, "\\]", "$$"),
+            (None, None) => break,
+        };
+        // "\\[" is a TeX line break with spacing, not a delimiter
+        if i > 0 && rest.as_bytes()[i - 1] == b'\\' {
+            out.push_str(&rest[..i + 2]);
+            rest = &rest[i + 2..];
+            continue;
+        }
+        match rest[i + 2..].find(close) {
+            Some(j) if !rest[i + 2..i + 2 + j].trim().is_empty() => {
+                let inner = rest[i + 2..i + 2 + j].trim();
+                out.push_str(&rest[..i]);
+                // macro definitions (MathJax preambles) are not content
+                if !["\\newcommand", "\\renewcommand", "\\def\\", "\\DeclareMathOperator"].iter().any(|m| inner.starts_with(m)) {
+                    out.push_str(d);
+                    out.push_str(inner);
+                    out.push_str(d);
+                }
+                rest = &rest[i + 2 + j + 2..];
+            }
+            _ => {
+                out.push_str(&rest[..i + 2]);
+                rest = &rest[i + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn flush(cur: &mut Cur, d: &Depth, boil: &[u32], rt: (u32, u32), elem: u32, kind: Kind, out: &mut Vec<Block>) {
+    let t = if d.pre > 0 { cur.text.trim_matches(|c| c == '\n' || c == '\r') } else { cur.text.trim() };
+    if !t.trim().is_empty() {
+        let text: String = if d.pre > 0 {
+            // code: lines as written (indentation kept), trailing spaces and outer blank lines removed
+            t.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim_matches('\n').to_string()
+        } else {
+            unify_tex(t.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n"))
+        };
+        let kind = if d.pre > 0 { Kind::Pre } else { kind };
         let (u, chars) = units(&text);
         out.push(Block {
+            kind,
+            quote: d.quote.min(9) as u8,
+            lang: if d.pre > 0 { std::mem::take(&mut cur.lang) } else { String::new() },
+            th: d.th > 0,
             text,
             chars,
             link_chars: cur.link_chars.min(chars),
@@ -201,9 +398,13 @@ fn flush(cur: &mut Cur, d: &Depth, boil: &[u32], rt: (u32, u32), out: &mut Vec<B
             pre: d.pre > 0,
             boil_anc: boil.to_vec(),
             hidden: d.hidden > 0,
+            strong: d.strong > 0,
             row: rt.0,
             table: rt.1,
             cells: false,
+            elem,
+            comment: d.comment > 0,
+            deferred: d.deferred > 0,
             base: Class::Bad,
             class: Class::Bad,
         });
@@ -211,6 +412,39 @@ fn flush(cur: &mut Cur, d: &Depth, boil: &[u32], rt: (u32, u32), out: &mut Vec<B
     cur.text.clear();
     cur.link_chars = 0;
     cur.space = false;
+    if d.pre == 0 {
+        cur.lang.clear();
+    }
+}
+
+/// Language of a code block from its class: "language-x", "lang-x", "highlight-source-x", "brush: x"
+fn fence_lang(class: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(class).ok()?;
+    let ok = |l: &str| !l.is_empty() && l.len() <= 20 && l.bytes().all(|c| c.is_ascii_alphanumeric() || b"+#-_.".contains(&c));
+    let mut toks = s.split(|c: char| c.is_ascii_whitespace() || c == ';').filter(|t| !t.is_empty());
+    while let Some(t) = toks.next() {
+        let t = t.to_ascii_lowercase();
+        for pre in ["language-", "lang-", "highlight-source-"] {
+            if let Some(l) = t.strip_prefix(pre) {
+                if ok(l) && l != "none" && l != "plaintext" && l != "text" {
+                    return Some(l.to_string());
+                }
+            }
+        }
+        if t == "brush:" {
+            if let Some(l) = toks.next() {
+                let l = l.to_ascii_lowercase();
+                if ok(&l) {
+                    return Some(l);
+                }
+            }
+        } else if let Some(l) = t.strip_prefix("brush:") {
+            if ok(l) {
+                return Some(l.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Parse a UTF-8 HTML document into classified blocks.
@@ -225,57 +459,204 @@ pub fn page(html: &str, opt: &Options) -> Page {
     let mut stack: Vec<Frame> = Vec::with_capacity(64);
     let mut boil_open: Vec<u32> = Vec::new();
     let mut n_boil: u32 = 0;
+    let mut strong_boil: Vec<bool> = Vec::new();
     let (mut rows, mut tables): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
     let mut n_rt: u32 = 0;
+    p.parents.push(u32::MAX);
+    let mut hlevels: Vec<u8> = Vec::new();
+    let mut lists: Vec<(bool, u32)> = Vec::new();
+    let mut item: Option<Kind> = None;
+    // text positions just after open emphasis markers
+    let mut emph: Vec<(usize, usize, usize)> = Vec::new(); // (position after the marker, marker length, block count)
+    // a block break inside an open emphasis: its markers in the text being flushed are removed
+    macro_rules! strip_emph {
+        () => {
+            for e in emph.iter_mut().rev() {
+                if e.2 == p.blocks.len() && e.0 <= cur.text.len() && e.0 >= e.1 {
+                    cur.text.replace_range(e.0 - e.1..e.0, "");
+                    e.2 = usize::MAX;
+                }
+            }
+        };
+    }
+    // kind of the text gathered so far: list item (once), heading, or paragraph
+    macro_rules! kind_now {
+        () => {
+            match item.take() {
+                Some(k) => k,
+                None => match hlevels.last() {
+                    Some(&l) => Kind::Heading(l),
+                    None => Kind::Para,
+                },
+            }
+        };
+    }
     for e in ev.iter() {
         match e {
             Ev::Title(t) => p.title = String::from_utf8_lossy(t).split_whitespace().collect::<Vec<_>>().join(" "),
-            Ev::Open { tag, class, id, role, link, hidden } => {
+            Ev::Open { tag, class, id, role, link, hidden, deferred } => {
                 if tag == b"br" {
                     cur.text.push('\n');
                     cur.space = false;
-                    stack.push(Frame { rt: 0, block: false, boiler: false, main: false, heading: false, pre: false, hidden: false, link: false, bidx: None });
+                    let eid = stack.last().map(|f| f.eid).unwrap_or(0);
+                    stack.push(Frame { mark: 0, strong: false, eid, deferred: false, comment: false, rt: 0, block: false, boiler: false, main: false, heading: false, pre: false, hidden: false, link: false, skip: false, quote: false, bidx: None });
                     continue;
                 }
-                let block = in_list(tag, BLOCK_TAGS);
+                let hidden = hidden || class_is(class, HIDE_CLASSES);
+                // hidden inline text inside visible text (screen-reader labels, hidden MathML copies next to
+                // formula images) is skipped, so the sentence stays whole; other hidden elements are their own
+                // block, so their text keeps the hidden mark (used when the page has nothing visible)
+                let skip = hidden && !deferred && d.hidden == 0 && !in_list(tag, BLOCK_TAGS);
+                let block = in_list(tag, BLOCK_TAGS) || (hidden && !skip);
+                let par = stack.last().map(|f| f.eid).unwrap_or(0);
                 if block {
-                    flush(&mut cur, &d, &boil_open, (rows.last().copied().unwrap_or(0), tables.last().copied().unwrap_or(0)), &mut p.blocks);
+                    strip_emph!();
+                    let had = !cur.text.trim().is_empty();
+                    let k = if had { kind_now!() } else { Kind::Para };
+                    flush(&mut cur, &d, &boil_open, (rows.last().copied().unwrap_or(0), tables.last().copied().unwrap_or(0)), par, k, &mut p.blocks);
                 }
-                let is_main = tag == b"main" || tag == b"article" || role == b"main" || role == b"article";
+                p.parents.push(par);
+                let eid = (p.parents.len() - 1) as u32;
+                let is_main = tag == b"main" || tag == b"article" || role == b"main" || role == b"article"
+                    || class_is(class, CONTENT_CLASSES);
                 let header = tag == b"header" || words_hit(class, &["header"]) || words_hit(id, &["header"]);
                 let boiler = in_list(tag, BOILER_TAGS)
                     || in_list(role, BOILER_ROLES)
-                    || words_hit(class, BOILER_WORDS)
-                    || words_hit(id, BOILER_WORDS)
+                    || in_list(role, BOILER_ROLES_MORE)
+                    || boiler_hit(class)
+                    || boiler_hit(id)
                     || (header && d.main == 0);
                 let heading = tag.len() == 2 && tag[0] == b'h' && (b'1'..=b'6').contains(&tag[1]);
                 let pre = tag == b"pre";
-                let boiler = boiler && !is_main;
+                let page_el = tag == b"body" || tag == b"html";
+                let boiler = boiler && !is_main && !page_el;
+                let strong = boiler && (words_hit(class, STRONG_WORDS) || words_hit(id, STRONG_WORDS));
+                let comment = !is_main && !page_el && (words_hit(class, COMMENT_WORDS) || words_hit(id, COMMENT_WORDS));
                 let bidx = if boiler {
                     n_boil += 1;
+                    strong_boil.push(strong);
                     boil_open.push(n_boil - 1);
                     Some(n_boil - 1)
                 } else {
                     None
                 };
+                let mark = if heading {
+                    hlevels.push(tag[1] - b'0');
+                    1
+                } else if tag == b"ul" || tag == b"ol" {
+                    lists.push((tag == b"ol", 0));
+                    2
+                } else if tag == b"th" {
+                    d.th += 1;
+                    3
+                } else if tag == b"code" && d.pre == 0 && opt.markdown {
+                    if cur.space && !cur.text.is_empty() && !cur.text.ends_with('\n') {
+                        cur.text.push(' ');
+                    }
+                    cur.space = false;
+                    cur.text.push('`');
+                    4
+                } else if opt.markdown && d.pre == 0 && d.heading == 0 && !heading
+                    && (tag == b"b" || tag == b"strong" || tag == b"em" || tag == b"i")
+                    && !stack.iter().any(|f| f.mark >= 4)
+                {
+                    // inline emphasis: **bold**, *italic* (not in headings, code or another emphasis)
+                    if cur.space && !cur.text.is_empty() && !cur.text.ends_with('\n') {
+                        cur.text.push(' ');
+                    }
+                    cur.space = false;
+                    let m = if tag == b"b" || tag == b"strong" { "**" } else { "*" };
+                    cur.text.push_str(m);
+                    emph.push((cur.text.len(), m.len(), p.blocks.len()));
+                    if m.len() == 2 { 5 } else { 6 }
+                } else {
+                    0
+                };
+                if tag == b"dt" {
+                    item = Some(Kind::Term);
+                }
+                if opt.markdown && (pre || (tag == b"code" && d.pre > 0)) && cur.lang.is_empty() {
+                    if let Some(l) = fence_lang(class) {
+                        cur.lang = l;
+                    }
+                }
+                if tag == b"li" {
+                    let depth = lists.len().max(1) as u8;
+                    let (ordered, n) = match lists.last_mut() {
+                        Some(l) => {
+                            l.1 += 1;
+                            (l.0, l.1)
+                        }
+                        None => (false, 0),
+                    };
+                    item = Some(Kind::Item(ordered, n, depth));
+                }
                 let rt = if tag == b"tr" { 1 } else if tag == b"table" { 2 } else { 0 };
                 if rt > 0 {
                     n_rt += 1;
                     if rt == 1 { rows.push(n_rt) } else { tables.push(n_rt); rows.push(0) }
                 }
-                let f = Frame { rt, block, boiler, main: is_main, heading, pre, hidden, link, bidx };
+                let f = Frame { mark, strong, eid, deferred, comment, rt, block, boiler, main: is_main, heading, pre, hidden, link, skip, quote: tag == b"blockquote", bidx };
+                if f.strong { d.strong += 1 }
+                if f.deferred { d.deferred += 1 }
+                if f.comment { d.comment += 1 }
                 if f.boiler { d.boiler += 1 }
                 if f.main { d.main += 1 }
                 if f.heading { d.heading += 1 }
                 if f.pre { d.pre += 1 }
                 if f.hidden { d.hidden += 1 }
+                if f.skip { d.skip += 1 }
+                if f.quote { d.quote += 1 }
                 if f.link { d.link += 1 }
                 stack.push(f);
             }
             Ev::Close => {
                 if let Some(f) = stack.pop() {
+                    if f.mark == 4 {
+                        cur.text.push('`');
+                    } else if f.mark == 5 || f.mark == 6 {
+                        let m = if f.mark == 5 { "**" } else { "*" };
+                        if let Some((pos, _, g)) = emph.pop() {
+                            if g == p.blocks.len() && pos <= cur.text.len() && cur.text.is_char_boundary(pos) {
+                                if cur.text[pos..].trim().is_empty() {
+                                    // empty span: the opener goes
+                                    cur.text.truncate(pos - m.len());
+                                    let n = cur.text.trim_end().len();
+                                    if n < cur.text.len() {
+                                        cur.text.truncate(n);
+                                        cur.space = true;
+                                    }
+                                } else {
+                                    // spaces move outside the markers ("** a **" is not Markdown)
+                                    let lead = cur.text[pos..].len() - cur.text[pos..].trim_start().len();
+                                    if lead > 0 {
+                                        cur.text.replace_range(pos - m.len()..pos + lead, &format!(" {m}"));
+                                    }
+                                    let n = cur.text.trim_end().len();
+                                    let tail = cur.text.split_off(n);
+                                    cur.text.push_str(m);
+                                    if !tail.is_empty() {
+                                        cur.space = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if f.block {
-                        flush(&mut cur, &d, &boil_open, (rows.last().copied().unwrap_or(0), tables.last().copied().unwrap_or(0)), &mut p.blocks);
+                        strip_emph!();
+                        let had = !cur.text.trim().is_empty();
+                        let k = if had { kind_now!() } else { Kind::Para };
+                        flush(&mut cur, &d, &boil_open, (rows.last().copied().unwrap_or(0), tables.last().copied().unwrap_or(0)), f.eid, k, &mut p.blocks);
+                    }
+                    match f.mark {
+                        1 => {
+                            hlevels.pop();
+                        }
+                        2 => {
+                            lists.pop();
+                        }
+                        3 => d.th -= 1,
+                        _ => {}
                     }
                     if f.bidx.is_some() {
                         boil_open.pop();
@@ -286,15 +667,23 @@ pub fn page(html: &str, opt: &Options) -> Page {
                             tables.pop();
                         }
                     }
+                    if f.strong { d.strong -= 1 }
+                    if f.deferred { d.deferred -= 1 }
+                    if f.comment { d.comment -= 1 }
                     if f.boiler { d.boiler -= 1 }
                     if f.main { d.main -= 1 }
                     if f.heading { d.heading -= 1 }
                     if f.pre { d.pre -= 1 }
                     if f.hidden { d.hidden -= 1 }
+                    if f.skip { d.skip -= 1 }
+                    if f.quote { d.quote -= 1 }
                     if f.link { d.link -= 1 }
                 }
             }
             Ev::Text(t) => {
+                if d.skip > 0 {
+                    continue;
+                }
                 let s = String::from_utf8_lossy(t);
                 if d.pre > 0 {
                     cur.text.push_str(&s);
@@ -322,22 +711,52 @@ pub fn page(html: &str, opt: &Options) -> Page {
             }
         }
     }
-    flush(&mut cur, &d, &boil_open, (rows.last().copied().unwrap_or(0), tables.last().copied().unwrap_or(0)), &mut p.blocks);
-    unwrap_boiler(&mut p.blocks, n_boil as usize, opt);
+    strip_emph!();
+    let k = kind_now!();
+    flush(&mut cur, &d, &boil_open, (0, 0), 0, k, &mut p.blocks);
+    unwrap_boiler(&mut p.blocks, &strong_boil, opt);
     if opt.tables {
         merge_rows(&mut p.blocks, opt);
     }
-    classify(&mut p.blocks, opt, false);
-    // pages that show their text only after scripts run: hidden text, if nothing visible is left
-    if !p.blocks.iter().any(|b| b.class == Class::Good) && p.blocks.iter().any(|b| b.hidden) {
-        classify(&mut p.blocks, opt, true);
+    classify(&mut p.blocks, &p.parents, opt, 0);
+    // pages that show their text only after scripts run (streamed React pages, noscript copies for crawlers):
+    // hidden text, if nothing visible is left or the hidden text holds far more good text than the visible page
+    if p.blocks.iter().any(|b| b.hidden) {
+        let good = |bs: &[Block]| bs.iter().filter(|b| b.class == Class::Good).map(|b| b.chars).sum::<usize>();
+        let g1 = good(&p.blocks);
+        if g1 == 0 {
+            classify(&mut p.blocks, &p.parents, opt, 2);
+        } else if opt.hidden_dominant && p.blocks.iter().any(|b| b.deferred) {
+            let mut alt = p.blocks.clone();
+            classify(&mut alt, &p.parents, opt, 1);
+            let g2 = good(&alt);
+            if g2 >= 3 * g1 && g2 >= g1 + 500 {
+                p.blocks = alt;
+            }
+        }
     }
+    if debug() {
+        for b in &p.blocks {
+            let t: String = b.text.chars().take(70).collect();
+            eprintln!("{:?} base={:?} u={:.0} ld={:.2} boil={} strong={} hid={} main={} | {}", b.class, b.base, b.units,
+                b.link_chars as f32 / b.chars.max(1) as f32, b.boiler, b.strong, b.hidden, b.main, t.replace('\n', " "));
+        }
+    }
+    p.parents = Vec::new();
     p
+}
+
+/// ELEK_DEBUG=1: print every block with its decision to stderr
+fn debug() -> bool {
+    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var_os("ELEK_DEBUG").is_some())
 }
 
 /// A boilerplate-marked element that holds a large share of the page's long text is a page wrapper
 /// (e.g. class "has-sidebar" on the whole layout), not boilerplate: its mark is ignored.
-fn unwrap_boiler(blocks: &mut [Block], n: usize, _o: &Options) {
+/// The same holds for strong marks (cookie, popup, modal): a "modal" class on the page layout does not drop the page.
+fn unwrap_boiler(blocks: &mut [Block], strong: &[bool], _o: &Options) {
+    let n = strong.len();
     if n == 0 {
         return;
     }
@@ -352,6 +771,124 @@ fn unwrap_boiler(blocks: &mut [Block], n: usize, _o: &Options) {
     let wrapper: Vec<bool> = under.iter().map(|&c| c >= 100 && c as f32 >= 0.25 * total as f32).collect();
     for b in blocks.iter_mut() {
         b.boiler = b.boil_anc.iter().any(|&i| !wrapper[i as usize]);
+        b.strong = b.boil_anc.iter().any(|&i| strong[i as usize] && !wrapper[i as usize]);
+    }
+}
+
+/// show: 0 = visible text only, 1 = also deferred text, 2 = all hidden text too
+fn visible(b: &Block, show: u8) -> bool {
+    !b.hidden || show == 2 || (show == 1 && b.deferred)
+}
+
+fn repeated_items(blocks: &mut [Block], parents: &[u32], show_hidden: u8, ratio: f32) -> bool {
+    let n = parents.len();
+    let ok = |b: &Block| !b.boiler && !b.comment && visible(b, show_hidden) && has_letters(&b.text);
+    let mut units = vec![0f32; n];
+    let mut links = vec![0usize; n];
+    let mut chars = vec![0usize; n];
+    for b in blocks.iter().filter(|b| ok(b)) {
+        let mut e = b.elem;
+        while (e as usize) < n {
+            units[e as usize] += b.units;
+            links[e as usize] += b.link_chars;
+            chars[e as usize] += b.chars;
+            e = parents[e as usize];
+        }
+    }
+    // per parent: number and word units of children that are items
+    let mut cnt = vec![0u32; n];
+    let mut tot = vec![0f32; n];
+    for e in 1..n {
+        let p = parents[e];
+        if (p as usize) < n && units[e] >= 15.0 && (links[e] as f32) <= 0.6 * chars[e] as f32 {
+            cnt[p as usize] += 1;
+            tot[p as usize] += units[e];
+        }
+    }
+    let best = (1..n).filter(|&e| cnt[e] >= 3).max_by(|&a, &b| tot[a].total_cmp(&tot[b]));
+    let best = match best {
+        Some(b) => b as u32,
+        None => return false,
+    };
+    let good_units: f32 = blocks.iter().filter(|b| b.class == Class::Good).map(|b| b.units).sum();
+    if tot[best as usize] < ratio * good_units {
+        return false;
+    }
+    // blocks inside an item of `best`
+    let item_of = |mut e: u32| {
+        let mut child = u32::MAX;
+        while (e as usize) < n && e > best {
+            child = e;
+            e = parents[e as usize];
+        }
+        if e == best && child != u32::MAX && units[child as usize] >= 15.0 && (links[child as usize] as f32) <= 0.6 * chars[child as usize] as f32 {
+            Some(child)
+        } else {
+            None
+        }
+    };
+    let mut changed = false;
+    for b in blocks.iter_mut() {
+        if b.class != Class::Good && ok(b) && b.units >= 2.0 && item_of(b.elem).is_some() {
+            b.class = Class::Good;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn content_root(blocks: &mut [Block], parents: &[u32], o: &Options, show_hidden: u8) {
+    let n = parents.len();
+    let total: usize = blocks.iter().filter(|b| b.class == Class::Good).map(|b| b.chars).sum();
+    if total < 200 {
+        return;
+    }
+    let up = |acc: &mut Vec<usize>, mut e: u32, c: usize| {
+        while (e as usize) < n {
+            acc[e as usize] += c;
+            e = parents[e as usize];
+        }
+    };
+    let mut good = vec![0usize; n];
+    let mut vis = vec![0usize; n];
+    for b in blocks.iter() {
+        if b.class == Class::Good {
+            up(&mut good, b.elem, b.chars);
+        }
+        if !b.boiler && visible(b, show_hidden) {
+            up(&mut vis, b.elem, b.chars);
+        }
+    }
+    // elements holding >= root_share of the good text form one chain; the last one in document order is the deepest
+    let need = (o.root_share * total as f32) as usize;
+    let root = match (1..n).rev().find(|&e| good[e] >= need) {
+        Some(r) => r as u32,
+        None => return,
+    };
+    if (good[root as usize] as f32) < o.root_purity * vis[root as usize] as f32 {
+        return;
+    }
+    let inside = |mut e: u32| {
+        while e > root && (e as usize) < n {
+            e = parents[e as usize];
+        }
+        e == root
+    };
+    for b in blocks.iter_mut() {
+        if inside(b.elem) {
+            let ld = b.link_chars as f32 / b.chars.max(1) as f32;
+            if b.class != Class::Good
+                && !b.boiler
+                && visible(b, show_hidden)
+                && ld <= o.max_link_density
+                && b.units >= o.root_min_units
+                && has_letters(&b.text)
+            {
+                b.class = Class::Good;
+            }
+        } else if b.class == Class::Good && b.units < o.boiler_units && !(o.comments && b.comment) {
+            b.class = Class::Bad;
+        }
     }
 }
 
@@ -376,6 +913,8 @@ fn merge_rows(blocks: &mut Vec<Block>, o: &Options) {
             m.boiler = g.iter().any(|b| b.boiler);
             m.hidden = g.iter().all(|b| b.hidden);
             m.cells = true;
+            m.th = g.iter().all(|b| b.th);
+            m.kind = Kind::Para;
             out.push(m);
         } else {
             out.extend(g.iter().cloned());
@@ -385,12 +924,83 @@ fn merge_rows(blocks: &mut Vec<Block>, o: &Options) {
     *blocks = out;
 }
 
-fn classify(blocks: &mut [Block], o: &Options, show_hidden: bool) {
+/// A heading with no kept text under it (before the next heading of the same or a higher level) goes.
+fn drop_dangling_headings(blocks: &mut [Block]) {
+    // a heading is short; a long block inside heading markup is an unclosed tag around the text
+    let lvl = |b: &Block| {
+        if b.units > 30.0 || (b.units >= 10.0 && ends_sentence(&b.text)) {
+            return None;
+        }
+        match b.kind {
+            Kind::Heading(l) => Some(l),
+            _ if b.heading => Some(6),
+            _ => None,
+        }
+    };
+    let mut keep_under = vec![false; blocks.len()];
+    let mut open: Vec<(usize, u8)> = Vec::new();
+    for (i, b) in blocks.iter().enumerate() {
+        if b.class != Class::Good {
+            continue;
+        }
+        match lvl(b) {
+            Some(l) => {
+                while open.last().is_some_and(|&(_, ol)| ol >= l) {
+                    open.pop();
+                }
+                open.push((i, l));
+            }
+            None => {
+                for &(j, _) in &open {
+                    keep_under[j] = true;
+                }
+                open.clear();
+            }
+        }
+    }
+    // three or more headings of one level in a row, with nothing under them, are a list of titles: kept
+    let good: Vec<usize> = (0..blocks.len()).filter(|&i| blocks[i].class == Class::Good).collect();
+    let mut k = 0;
+    while k < good.len() {
+        let i = good[k];
+        let l = match lvl(&blocks[i]) {
+            Some(l) if !keep_under[i] => l,
+            _ => {
+                k += 1;
+                continue;
+            }
+        };
+        let mut e = k + 1;
+        while e < good.len() && !keep_under[good[e]] && lvl(&blocks[good[e]]) == Some(l) {
+            e += 1;
+        }
+        if e - k >= 3 {
+            for &j in &good[k..e] {
+                keep_under[j] = true;
+            }
+        }
+        k = e;
+    }
+    // never empties a page
+    if blocks.iter().enumerate().all(|(i, b)| b.class != Class::Good || (lvl(b).is_some() && !keep_under[i])) {
+        return;
+    }
+    for (i, b) in blocks.iter_mut().enumerate() {
+        if b.class == Class::Good && lvl(b).is_some() && !keep_under[i] {
+            b.class = Class::Bad;
+        }
+    }
+}
+
+fn classify(blocks: &mut [Block], parents: &[u32], o: &Options, show_hidden: u8) {
     // 1. on its own
     for b in blocks.iter_mut() {
         let ld = b.link_chars as f32 / b.chars.max(1) as f32;
-        b.class = if (b.hidden && !show_hidden) || !has_letters(&b.text) || ld > o.max_link_density || (b.boiler && b.units < o.boiler_units) {
+        b.class = if b.strong || !visible(b, show_hidden) || !has_letters(&b.text) || ld > o.max_link_density || (b.boiler && b.units < o.boiler_units) {
             Class::Bad
+        } else if b.kind == Kind::Pre && ld <= 0.2 && b.units >= 3.0 {
+            // code and preformatted text have no sentence ends: kept on their own
+            Class::Good
         } else if b.units < o.short_units {
             Class::Short
         } else if (b.units >= o.good_units && ld <= 0.3) || (b.units >= 10.0 && ld <= 0.2 && ends_sentence(&b.text)) {
@@ -438,25 +1048,40 @@ fn classify(blocks: &mut [Block], o: &Options, show_hidden: bool) {
         let mut agg: HashMap<u32, (usize, usize, usize, f32, bool)> = HashMap::new();
         for b in blocks.iter().filter(|b| b.cells) {
             let e = agg.entry(b.table).or_insert((0, 0, 0, 0.0, true));
-            e.0 += 1;
+            // rows with letters (number-only rows are kept with their table, but do not make one)
+            e.0 += has_letters(&b.text) as usize;
             e.1 += b.chars;
             e.2 += b.link_chars;
             e.3 += b.units;
-            e.4 &= !b.boiler && (b.main || !has_main) && (!b.hidden || show_hidden);
+            e.4 &= !b.boiler && (b.main || !has_main) && visible(b, show_hidden);
         }
-        for b in blocks.iter_mut().filter(|b| b.cells && has_letters(&b.text)) {
+        for b in blocks.iter_mut().filter(|b| b.cells && !b.strong && visible(b, show_hidden)) {
             let (n, c, l, u, ok) = agg[&b.table];
-            if ok && n >= 3 && u >= 20.0 && (l as f32) <= 0.5 * c as f32 && (b.link_chars as f32) <= 0.5 * b.chars as f32 {
+            if ok && n >= 2 && u >= 8.0 && (l as f32) <= 0.5 * c as f32 && (b.link_chars as f32) <= 0.5 * b.chars as f32 {
                 b.class = Class::Good;
             }
         }
+    }
+    // 2b2. comment sections go when the page has its own main text
+    if !o.comments {
+        let other: usize = blocks.iter().filter(|b| b.class == Class::Good && !b.comment).map(|b| b.chars).sum();
+        if other >= 300 {
+            for b in blocks.iter_mut().filter(|b| b.comment) {
+                b.class = Class::Bad;
+            }
+        }
+    }
+    // 2c. content root (as Readability and Trafilatura pick a content node): the deepest element that
+    // holds most of the good text. Inside it shorter blocks are kept; outside it short good blocks go.
+    if o.content_root && parents.len() > 1 {
+        content_root(blocks, parents, o, show_hidden);
     }
     // 3. main region
     let good_chars: usize = blocks.iter().filter(|b| b.class == Class::Good).map(|b| b.chars).sum();
     let main_chars: usize = blocks.iter().filter(|b| b.class == Class::Good && b.main).map(|b| b.chars).sum();
     if good_chars > 0 && main_chars as f32 >= 0.6 * good_chars as f32 {
         for b in blocks.iter_mut() {
-            if b.class == Class::Good && !b.main && b.units < o.boiler_units {
+            if b.class == Class::Good && !b.main && b.units < o.boiler_units && !(o.comments && b.comment) {
                 b.class = Class::Bad;
             }
         }
@@ -471,7 +1096,7 @@ fn classify(blocks: &mut [Block], o: &Options, show_hidden: bool) {
             b.class != Class::Good
                 && !b.boiler
                 && (b.main || !has_main)
-                && (!b.hidden || show_hidden)
+                && visible(b, show_hidden)
                 && b.units >= 2.0
                 && has_letters(&b.text)
         };
@@ -483,6 +1108,13 @@ fn classify(blocks: &mut [Block], o: &Options, show_hidden: bool) {
                 }
             }
             good_chars = g + c;
+        }
+    }
+    // 3c. repeated items (card grids, lists of posts, products, courses; after rs-trafilatura): the parent with the
+    // most children that each hold >= 15 word units; its items are kept when they hold more text than the good blocks
+    if o.listings && parents.len() > 1 {
+        if repeated_items(blocks, parents, show_hidden, o.items_ratio) {
+            good_chars = blocks.iter().filter(|b| b.class == Class::Good).map(|b| b.chars).sum();
         }
     }
     // 4. never empty: no good block -> the near blocks; none -> the short text blocks, if they add up
@@ -511,7 +1143,7 @@ fn classify(blocks: &mut [Block], o: &Options, show_hidden: bool) {
         // listings whose excerpts are whole links (blog and news index pages)
         if !any {
             for b in blocks.iter_mut() {
-                if b.units >= o.good_units && (!b.boiler || b.main) && (!b.hidden || show_hidden) && has_letters(&b.text) {
+                if b.units >= o.good_units && (!b.boiler || b.main) && visible(b, show_hidden) && has_letters(&b.text) {
                     b.class = Class::Good;
                 }
             }
@@ -529,16 +1161,86 @@ fn classify(blocks: &mut [Block], o: &Options, show_hidden: bool) {
             b.class = Class::Bad;
         }
     }
+    drop_dangling_headings(blocks);
 }
 
 impl Page {
+    /// Plain text: one line per paragraph, list item and table row; code as written.
     pub fn text(&self) -> String {
+        self.render(false)
+    }
+
+    /// Plain text, or Markdown: "#" headings, "-"/"1." list items, "| a | b |" tables with a header row,
+    /// ``` code blocks; paragraphs separated by a blank line.
+    pub fn render(&self, markdown: bool) -> String {
         let mut s = String::new();
+        let mut prev: Option<&Block> = None;
         for b in self.blocks.iter().filter(|b| b.class == Class::Good) {
-            if !s.is_empty() {
-                s.push('\n');
+            if !markdown {
+                if !s.is_empty() {
+                    s.push('\n');
+                }
+                s.push_str(&b.text);
+                continue;
             }
-            s.push_str(&b.text);
+            let same_table = prev.is_some_and(|p| p.cells && b.cells && p.table == b.table);
+            let tight = same_table || prev.is_some_and(|p| matches!(p.kind, Kind::Item(..)) && matches!(b.kind, Kind::Item(..)));
+            if !s.is_empty() {
+                s.push_str(if tight { "\n" } else { "\n\n" });
+            }
+            let start = s.len();
+            if b.cells {
+                let cols: Vec<&str> = b.text.split(" | ").collect();
+                s.push_str("| ");
+                s.push_str(&cols.iter().map(|c| c.replace('|', "\\|").replace('\n', " ")).collect::<Vec<_>>().join(" | "));
+                s.push_str(" |");
+                if !same_table {
+                    s.push_str("\n|");
+                    for _ in &cols {
+                        s.push_str(" --- |");
+                    }
+                }
+            } else {
+                match b.kind {
+                    Kind::Heading(l) => {
+                        for _ in 0..l.clamp(1, 6) {
+                            s.push('#');
+                        }
+                        s.push(' ');
+                        s.push_str(&b.text.replace('\n', " "));
+                    }
+                    Kind::Item(ordered, n, depth) => {
+                        let ind = "  ".repeat(depth.saturating_sub(1) as usize);
+                        s.push_str(&ind);
+                        if ordered {
+                            s.push_str(&format!("{}. ", n.max(1)));
+                        } else {
+                            s.push_str("- ");
+                        }
+                        s.push_str(&b.text.replace('\n', &format!("\n{ind}  ")));
+                    }
+                    Kind::Pre => {
+                        s.push_str("```");
+                        s.push_str(&b.lang);
+                        s.push('\n');
+                        s.push_str(&b.text);
+                        s.push_str("\n```");
+                    }
+                    Kind::Term => {
+                        s.push_str("**");
+                        s.push_str(&b.text.replace('\n', " "));
+                        s.push_str("**");
+                    }
+                    Kind::Para => s.push_str(&b.text),
+                }
+            }
+            if b.quote > 0 {
+                // blockquote: every line gets "> " per level (a quoted post in a forum reply stays apart)
+                let q = "> ".repeat(b.quote as usize);
+                let body = s.split_off(start);
+                s.push_str(&body.lines().map(|l| format!("{q}{l}").trim_end().to_string()).collect::<Vec<_>>().join("\n"));
+            }
+            prev = Some(b);
         }
         s
     }
@@ -600,6 +1302,7 @@ pub fn remove_site_repeats(pages: &mut [Page], hosts: &[String], min_pages: usiz
                     b.class = Class::Bad;
                 }
             }
+            drop_dangling_headings(&mut p.blocks);
         }
     });
 }
@@ -663,6 +1366,133 @@ mod tests {
         let t = ex(&html);
         assert!(t.contains("number 11"));
         assert!(!t.contains("Terms") && !t.contains("About"));
+    }
+
+    #[test]
+    fn cookie_dialog_and_dangling_headings_dropped() {
+        let html = r#"<body><div id="consent-manager" class="d-none"><div id="consent-banner"><p>By clicking accept all you allow the use of the following services on our website, and you can change this at any time later in the settings of the shop.</p></div></div>
+            <article><h1>Pool heat pump control unit</h1><p>The control unit replaces the old display of the heat pump and works with the app on the phone, also over the home network.</p>
+            <h4>Explore more</h4><h2>You may also like</h2></article></body>"#;
+        let t = ex(html);
+        assert!(t.contains("control unit replaces") && t.contains("Pool heat pump"), "{t}");
+        assert!(!t.contains("clicking accept") && !t.contains("Explore more") && !t.contains("You may also like"), "{t}");
+    }
+
+    #[test]
+    fn data_table_keeps_number_rows_calendar_dropped() {
+        let mut html = String::from("<body><main><p>Monthly rainfall in the city, measured at the airport station since the year two thousand.</p><table><tr><th>Month</th><th>Rain</th><th>Days</th></tr>");
+        html += "<tr><td>January</td><td>48</td><td>9</td></tr><tr><td>February</td><td>41</td><td>8</td></tr><tr><td>2024</td><td>612</td><td>101</td></tr></table>";
+        html += "<table><tr><td>mo</td><td>tu</td><td>we</td><td>th</td><td>fr</td><td>sa</td><td>su</td></tr><tr><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td><td>6</td><td>7</td></tr><tr><td>8</td><td>9</td><td>10</td><td>11</td><td>12</td><td>13</td><td>14</td></tr></table></main></body>";
+        let t = ex(&html);
+        assert!(t.contains("January | 48 | 9") && t.contains("2024 | 612 | 101"), "{t}");
+        assert!(!t.contains("mo | tu"), "{t}");
+    }
+
+    #[test]
+    fn markdown_structure() {
+        let html = r#"<body><nav><a href="/">Home</a> <a href="/b">Blog</a></nav><article><h2>Setup steps</h2>
+            <p>Install the package with the command below and then restart the shell before you go on with the next step.</p>
+            <pre><code>pip install elek
+if x:
+    print(x)</code></pre>
+            <p>The options are shown in the table, and each one can be changed later in the file called <code>config.toml</code>.</p>
+            <ol><li>Open the settings file in your editor</li><li>Change the number of threads to eight</li></ol>
+            <table><tr><th>Option</th><th>Default</th></tr><tr><td>threads</td><td>4</td></tr><tr><td>site repeats</td><td>3</td></tr><tr><td>tables</td><td>yes</td></tr></table>
+            <p>The area of a circle is <math><semantics><mi>A</mi><annotation encoding="application/x-tex">A = \pi r^2</annotation></semantics></math> for radius r.</p>
+            </article><footer><a href="/terms">Terms</a></footer></body>"#;
+        let mut o = Options::default();
+        o.markdown = true;
+        let t = page(html, &o).render(true);
+        assert!(t.contains("## Setup steps"), "{t}");
+        assert!(t.contains("```\npip install elek\nif x:\n    print(x)\n```"), "{t}");
+        assert!(t.contains("`config.toml`"), "{t}");
+        assert!(t.contains("1. Open the settings file") && t.contains("2. Change the number"), "{t}");
+        assert!(t.contains("| Option | Default |\n| --- | --- |\n| threads | 4 |"), "{t}");
+        assert!(t.contains("$A = \\pi r^2$"), "{t}");
+        assert!(!t.contains("Terms") && !t.contains("Blog"), "{t}");
+    }
+
+    #[test]
+    fn math_in_one_notation() {
+        let html = r#"<body><article>
+            <p>The roots of the equation are <math><mi>x</mi><mo>=</mo><mfrac><mrow><mo>−</mo><mi>b</mi><mo>±</mo><msqrt><msup><mi>b</mi><mn>2</mn></msup><mo>−</mo><mn>4</mn><mi>a</mi><mi>c</mi></msqrt></mrow><mrow><mn>2</mn><mi>a</mi></mrow></mfrac></math> for every quadratic.</p>
+            <p>Wikipedia shows the energy as <span class="mwe-math-element"><span class="mwe-math-mathml-inline" style="display: none;"><math><semantics><mi>E</mi><annotation encoding="application/x-tex">{\displaystyle E=mc^{2}}</annotation></semantics></math></span><img class="mwe-math-fallback-image-inline" src="/media/math/render/svg/abc" alt="{\displaystyle E=mc^{2}}"></span> in this article.</p>
+            <p>A sum of angles is <math><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover><msub><mi>θ</mi><mi>i</mi></msub></math> in the plane, as the book says.</p>
+            <p>The script form <span class="MathJax" id="MathJax-Element-1-Frame">y = x²</span><script type="math/tex">y = x^2</script> is shown once, and inline \(a+b\) and display \[c+d\] keep their math.</p>
+            <p>An image formula <img src="https://s0.wp.com/latex.php?latex=a%5E2&bg=fff" alt="a^2+b^2=c^2" class="latex"> from a blog with many posts.</p>
+            </article></body>"#;
+        let t = ex(html);
+        assert!(t.contains("$x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$"), "{t}");
+        assert!(t.contains("energy as $E=mc^{2}$ in this article") && t.matches("mc^{2}").count() == 1, "{t}");
+        assert!(t.contains("$\\sum_{i=1}^n\\theta_i$"), "{t}");
+        assert!(t.contains("$y = x^2$") && !t.contains("x²"), "{t}");
+        assert!(t.contains("inline $a+b$ and display $$c+d$$"), "{t}");
+        assert!(t.contains("$a^2+b^2=c^2$"), "{t}");
+    }
+
+    #[test]
+    fn modal_class_on_layout_keeps_page() {
+        let html = r#"<body><div class="page modal-wrapper"><nav><a href="/">Home</a></nav>
+            <p>The museum opens at nine in the morning and closes at six, every day of the week except Mondays.</p>
+            <p>Tickets cost twelve euros for adults, and children under twelve years of age get in for free.</p>
+            <div class="cookie-banner">We use cookies to improve your experience on this site, see our policy.</div></div></body>"#;
+        let t = ex(html);
+        assert!(t.contains("nine in the morning") && t.contains("twelve euros"), "{t}");
+        assert!(!t.contains("cookies"), "{t}");
+    }
+
+    #[test]
+    fn markdown_quotes_terms_code_language_emphasis() {
+        let html = r#"<body><article>
+            <p>I tried the fix from the first answer and it works on my machine, <strong>but not</strong> on the <em>server</em> yet.</p>
+            <blockquote><p>Restart the service after you change the configuration file, then check the log again.</p></blockquote>
+            <p>That was the missing step, thanks a lot for the detailed help with this problem today.</p>
+            <pre class="language-python"><code>def main():
+    print("hi")</code></pre>
+            <dl><dt>Threads</dt><dd>The number of worker threads used for extraction, four by default on small machines.</dd></dl>
+            <p>An empty <b> </b> span and <b>bold<p>across a block</p></b> leave no stray markers in the text here.</p>
+            </article></body>"#;
+        let mut o = Options::default();
+        o.markdown = true;
+        let t = page(html, &o).render(true);
+        assert!(t.contains("works on my machine, **but not** on the *server* yet."), "{t}");
+        assert!(t.contains("> Restart the service"), "{t}");
+        assert!(t.contains("```python\ndef main():\n    print(\"hi\")\n```"), "{t}");
+        assert!(t.contains("**Threads**\n\nThe number of worker threads"), "{t}");
+        assert!(t.contains("An empty span and **bold**"), "{t}");
+        assert!(!t.contains("** **") && !t.contains("****"), "{t}");
+    }
+
+    #[test]
+    fn builder_classes_not_boilerplate() {
+        let html = r#"<body class="page-template-elementor_header_footer"><div class="elementor-widget elementor-widget-text-editor"><div class="elementor-widget-container">
+            <p>The trail is five miles long and suits riders who already know how to handle roots and tight corners.</p></div></div>
+            <div class="sidebar-widget"><a href="/x">Recent posts</a> about the club and its trails</div></body>"#;
+        let t = ex(html);
+        assert!(t.contains("five miles"), "{t}");
+        assert!(!t.contains("Recent posts"));
+    }
+
+    #[test]
+    fn comments_dropped_when_page_has_main_text() {
+        let html = r#"<body><article><p>The city council approved the new budget on Tuesday after a long debate about schools and roads in the north.</p>
+            <p>The plan adds money for two new bridges and for repairs to older buildings in the centre of the town.</p>
+            <p>Work on the first bridge will start in spring and should end before the winter of the following year.</p></article>
+            <div id="comments"><p>I think this budget is a mistake and the council should have asked the people of the town first about it.</p></div></body>"#;
+        let t = ex(html);
+        assert!(t.contains("bridges") && !t.contains("mistake"), "{t}");
+        let mut o = Options::default();
+        o.comments = true;
+        assert!(page(html, &o).text().contains("mistake"));
+    }
+
+    #[test]
+    fn noscript_used_only_when_nothing_else() {
+        let html = r#"<body><div id="splash">Loading</div><noscript><div role="main"><h1>Multiple agents crashing</h1><p>Since the last update all of our agents crash a few minutes after start, and the logs show nothing useful.</p></div></noscript></body>"#;
+        let t = ex(html);
+        assert!(t.contains("agents crash") && !t.contains("<"), "{t}");
+        let html2 = r#"<body><p>The library opens at nine every morning and closes at six, except on public holidays and Sundays.</p><noscript>Please enable JavaScript to use this site properly.</noscript></body>"#;
+        assert!(!ex(html2).contains("JavaScript"));
     }
 
     #[test]

@@ -45,7 +45,7 @@ fn finish(pages: &mut [Page], urls: &[String], s: &Settings) -> Vec<(String, Str
         let hosts: Vec<String> = urls.iter().map(|u| extract::host(u)).collect();
         extract::remove_site_repeats(pages, &hosts, s.site_repeats, s.site_repeat_max_units);
     }
-    pages.par_iter().map(|p| (p.title.clone(), p.text())).collect()
+    pages.par_iter().map(|p| (p.title.clone(), p.render(s.options.markdown))).collect()
 }
 
 /// One extracted WARC record.
@@ -95,11 +95,14 @@ mod python {
         }
     }
 
-    fn settings(site_repeats: usize, listings: bool, tables: bool) -> Settings {
-        let mut s = Settings { site_repeats, ..Settings::default() };
-        s.options.listings = listings;
-        s.options.tables = tables;
-        s
+    /// Settings from the Python arguments.
+    fn settings(site_repeats: usize, markdown: bool, listings: bool, tables: bool, comments: bool) -> Settings {
+        let mut o = crate::Options::default();
+        o.markdown = markdown;
+        o.listings = listings;
+        o.tables = tables;
+        o.comments = comments;
+        Settings { options: o, site_repeats, ..Settings::default() }
     }
 
     fn pool<T: Send>(threads: usize, f: impl FnOnce() -> T + Send) -> T {
@@ -111,46 +114,58 @@ mod python {
     }
 
     /// Main text of one page (str, or bytes in any encoding).
+    /// `markdown=True` keeps the structure: headings, lists, tables, code blocks, math in TeX.
     #[pyfunction]
-    #[pyo3(name = "extract", signature = (html, listings=true, tables=true))]
-    fn py_extract(py: Python<'_>, html: &Bound<'_, PyAny>, listings: bool, tables: bool) -> PyResult<String> {
+    #[pyo3(name = "extract", signature = (html, markdown=false, listings=true, tables=true, comments=false))]
+    fn py_extract(
+        py: Python<'_>,
+        html: &Bound<'_, PyAny>,
+        markdown: bool,
+        listings: bool,
+        tables: bool,
+        comments: bool,
+    ) -> PyResult<String> {
         let b = bytes_of(html)?;
-        let o = settings(0, listings, tables).options;
-        Ok(py.allow_threads(|| crate::extract::page(&crate::decode::to_utf8(&b, None), &o).text()))
+        let o = settings(0, markdown, listings, tables, comments).options;
+        Ok(py.allow_threads(|| crate::extract::page(&crate::decode::to_utf8(&b, None), &o).render(o.markdown)))
     }
 
     /// Main texts of many pages in parallel. With `urls`, blocks repeated on at least
     /// `site_repeats` pages of the same host are dropped.
     #[pyfunction]
-    #[pyo3(name = "extract_batch", signature = (htmls, urls=None, threads=0, site_repeats=0, listings=true, tables=true))]
+    #[pyo3(name = "extract_batch", signature = (htmls, urls=None, threads=0, site_repeats=0, markdown=false, listings=true, tables=true, comments=false))]
     fn py_extract_batch(
         py: Python<'_>,
         htmls: Vec<Bound<'_, PyAny>>,
         urls: Option<Vec<String>>,
         threads: usize,
         site_repeats: usize,
+        markdown: bool,
         listings: bool,
         tables: bool,
+        comments: bool,
     ) -> PyResult<Vec<String>> {
         let b: Vec<Vec<u8>> = htmls.iter().map(bytes_of).collect::<PyResult<_>>()?;
         let u = urls.unwrap_or_default();
-        let s = settings(site_repeats, listings, tables);
+        let s = settings(site_repeats, markdown, listings, tables, comments);
         let out = py.allow_threads(|| pool(threads, || super::extract_many(&b, &u, &s)));
         Ok(out.into_iter().map(|(_, t)| t).collect())
     }
 
     /// All HTML responses of a WARC file: list of (record_id, url, title, text).
     #[pyfunction]
-    #[pyo3(name = "extract_warc", signature = (path, threads=0, site_repeats=3, listings=true, tables=true))]
+    #[pyo3(name = "extract_warc", signature = (path, threads=0, site_repeats=3, markdown=false, listings=true, tables=true, comments=false))]
     fn py_extract_warc(
         py: Python<'_>,
         path: String,
         threads: usize,
         site_repeats: usize,
+        markdown: bool,
         listings: bool,
         tables: bool,
+        comments: bool,
     ) -> PyResult<Vec<(String, String, String, String)>> {
-        let s = settings(site_repeats, listings, tables);
+        let s = settings(site_repeats, markdown, listings, tables, comments);
         let docs = py.allow_threads(|| pool(threads, || super::extract_warc(&path, &s))).map_err(|e| PyIOError::new_err(e.to_string()))?;
         Ok(docs.into_iter().map(|d| (d.id, d.url, d.title, d.text)).collect())
     }
