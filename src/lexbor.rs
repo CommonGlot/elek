@@ -25,9 +25,11 @@ impl Drop for Events {
 
 pub enum Ev<'a> {
     Title(&'a [u8]),
-    Open { tag: &'a [u8], class: &'a [u8], id: &'a [u8], role: &'a [u8], link: bool, hidden: bool, deferred: bool },
+    Open { tag: &'a [u8], class: &'a [u8], id: &'a [u8], role: &'a [u8], link: bool, hidden: bool, deferred: bool, ad: bool },
     Close,
     Text(&'a [u8]),
+    /// JSON-LD script
+    Json(&'a [u8]),
 }
 
 pub fn parse(html: &[u8]) -> Option<Events> {
@@ -80,6 +82,7 @@ impl<'a> Iterator for EvIter<'a> {
         Some(match k {
             b'H' => Ev::Title(self.s()),
             b'T' => Ev::Text(self.s()),
+            b'J' => Ev::Json(self.s()),
             b'C' => Ev::Close,
             _ => {
                 let tag = self.s();
@@ -88,7 +91,7 @@ impl<'a> Iterator for EvIter<'a> {
                 let role = self.s();
                 let f = self.b[self.i];
                 self.i += 1;
-                Ev::Open { tag, class, id, role, link: f & 1 != 0, hidden: f & 2 != 0, deferred: f & 4 != 0 }
+                Ev::Open { tag, class, id, role, link: f & 1 != 0, hidden: f & 2 != 0, deferred: f & 4 != 0, ad: f & 8 != 0 }
             }
         })
     }

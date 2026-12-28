@@ -24,24 +24,22 @@ fn meta_charset(b: &[u8]) -> Option<&'static Encoding> {
 }
 
 /// Decode a page body. `http_charset` is the charset parameter of the Content-Type header, if any.
+/// A byte-order mark decides first. A body that is valid UTF-8 is UTF-8 whatever its label says: pages that
+/// declare windows-1251 or gb2312 but are written in UTF-8 are common, and legacy text is never valid UTF-8 by chance.
 pub fn to_utf8<'a>(body: &'a [u8], http_charset: Option<&str>) -> Cow<'a, str> {
+    if let Some((e, _)) = Encoding::for_bom(body) {
+        return e.decode_with_bom_removal(body).0;
+    }
+    if let Ok(s) = std::str::from_utf8(body) {
+        return Cow::Borrowed(s);
+    }
     let enc = http_charset.and_then(|c| Encoding::for_label(c.trim().as_bytes())).or_else(|| meta_charset(body));
     let enc = match enc {
-        // a page that says latin1/ascii but is valid UTF-8 is UTF-8 in practice
-        Some(e) if e != encoding_rs::UTF_8 && e != encoding_rs::WINDOWS_1252 => e,
-        _ => {
-            if let Ok(s) = std::str::from_utf8(body) {
-                return Cow::Borrowed(s);
-            }
-            match enc {
-                Some(e) if e == encoding_rs::WINDOWS_1252 => e,
-                Some(e) if e == encoding_rs::UTF_8 => e,
-                _ => {
-                    let mut d = chardetng::EncodingDetector::new();
-                    d.feed(&body[..body.len().min(65536)], body.len() <= 65536);
-                    d.guess(None, true)
-                }
-            }
+        Some(e) => e, // a UTF-8 label with a few broken bytes stays UTF-8
+        None => {
+            let mut d = chardetng::EncodingDetector::new();
+            d.feed(&body[..body.len().min(65536)], body.len() <= 65536);
+            d.guess(None, true)
         }
     };
     let (s, _, _) = enc.decode(body);
@@ -58,5 +56,9 @@ mod tests {
         let (b, _, _) = encoding_rs::WINDOWS_1251.encode("<meta charset=windows-1251>Привет");
         assert!(to_utf8(&b, None).contains("Привет"));
         assert!(to_utf8(&b, Some("windows-1251")).contains("Привет"));
+        // declared windows-1251, written in UTF-8
+        let u = "<meta charset=windows-1251>Привет".as_bytes();
+        assert!(to_utf8(u, Some("windows-1251")).contains("Привет"));
+        assert!(to_utf8(u, None).contains("Привет"));
     }
 }

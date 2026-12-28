@@ -5,13 +5,15 @@
  *   'O' str str str str u8   element open: tag, class, id, role, flags
  *   'C'              element close
  *   'T' str          text node
+ *   'J' str          content of a <script type="application/ld+json">
  * flags: 1 = <a> with href, 2 = hidden (hidden attribute, aria-hidden=true, display:none, visibility:hidden, font-size:0),
- *        4 = deferred (hidden attribute, noscript)
+ *        4 = deferred (hidden attribute, noscript), 8 = ad slot (data-ad, data-ad-slot, data-advertisement, data-text-ad)
  * Math becomes text in TeX, $...$ inline and $$...$$ for display math: <math> from its TeX annotation (MathML,
  * KaTeX), its alttext, or else converted from presentation MathML; MathJax 2 <script type="math/tex"> from its
  * content (its rendered spans are skipped); formula images from their alt text.
  * Subtrees of script, style, template, svg, iframe, object, embed, canvas, select, button,
- * textarea, input, head are not written.
+ * textarea, input, head are not written, nor ruby annotations (rt, rp), the fallback text of audio, video and
+ * noembed, datalist, and citation marks (<sup> with a link and only a number or a short bracketed label).
  */
 #include <lexbor/html/html.h>
 #include <lexbor/dom/dom.h>
@@ -49,12 +51,14 @@ static int eq(const lxb_char_t *a, size_t n, const char *b) {
 
 static int skipped(const lxb_char_t *t, size_t n) {
     switch (n) {
+    case 2: return eq(t, n, "rt") || eq(t, n, "rp");
     case 3: return eq(t, n, "svg");
     case 4: return eq(t, n, "head");
-    case 5: return eq(t, n, "style") || eq(t, n, "embed") || eq(t, n, "input");
+    case 5: return eq(t, n, "style") || eq(t, n, "embed") || eq(t, n, "input") || eq(t, n, "audio") || eq(t, n, "video");
     case 6: return eq(t, n, "script") || eq(t, n, "iframe") || eq(t, n, "object") || eq(t, n, "canvas")
                    || eq(t, n, "select") || eq(t, n, "button");
-    case 8: return eq(t, n, "template") || eq(t, n, "textarea");
+    case 7: return eq(t, n, "noembed");
+    case 8: return eq(t, n, "template") || eq(t, n, "textarea") || eq(t, n, "datalist");
     default: return 0;
     }
 }
@@ -142,6 +146,12 @@ static void open_el(buf_t *b, lxb_dom_element_t *el, const lxb_char_t *name, siz
     if (ah && eq(ah, al, "true")) flags |= 2;
     const lxb_char_t *st = attr(el, "style", &sl);
     if (st && sl && (hidden_style(st, sl) || zero_font(el, st, sl))) flags |= 2;
+    for (lxb_dom_attr_t *at = lxb_dom_element_first_attribute(el); at; at = lxb_dom_element_next_attribute(at)) {
+        size_t an = 0;
+        const lxb_char_t *a = lxb_dom_attr_local_name(at, &an);
+        if (an >= 7 && a[0] == 'd' && a[4] == '-' && (eq(a, an, "data-ad") || eq(a, an, "data-ad-slot")
+            || eq(a, an, "data-advertisement") || eq(a, an, "data-text-ad"))) { flags |= 8; break; }
+    }
     put_u8(b, 'O');
     put_str(b, name, nlen);
     put_str(b, c, cl);
@@ -501,6 +511,40 @@ static void math_el(buf_t *b, lxb_dom_node_t *m) {
     free(t.p);
 }
 
+/* <sup><a href="#cite_note-1">[1]</a></sup>: a citation mark. Its text is a number, numbers with commas or dashes,
+   or a short label in brackets ("[a]", "[note 2]"); the mark would glue onto the word before it ("TEL1" + "1"). */
+static int cite_sup(lxb_dom_node_t *n) {
+    int links = 0;
+    for (lxb_dom_node_t *c = n->first_child; c; c = c->next) {
+        if (c->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            size_t l = 0;
+            const lxb_char_t *t = lxb_dom_element_local_name(lxb_dom_interface_element(c), &l);
+            if (!eq(t, l, "a")) return 0;
+            links++;
+        }
+    }
+    if (!links) return 0;
+    size_t tl = 0;
+    lxb_char_t *t = lxb_dom_node_text_content(n, &tl);
+    if (!t) return 0;
+    size_t a = 0, b = tl;
+    while (a < b && is_sp(t[a])) a++;
+    while (b > a && is_sp(t[b - 1])) b--;
+    int ok = b > a && b - a <= 12;
+    int br = ok && t[a] == '[' && t[b - 1] == ']';
+    int digits = 0;
+    for (size_t i = a; ok && i < b; i++) {
+        lxb_char_t c = t[i];
+        if (c >= '0' && c <= '9') digits++;
+        else if (c == ',' || c == '-' || c == ' ' || c == '[' || c == ']') {}
+        else if (br && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {}
+        else ok = 0;
+    }
+    if (ok && !br && !digits) ok = 0;
+    lxb_dom_document_destroy_text(n->owner_document, t);
+    return ok;
+}
+
 int elek_parse(const unsigned char *html, size_t len, unsigned char **out, size_t *out_len) {
     *out = NULL; *out_len = 0;
     lxb_html_document_t *doc = lxb_html_document_create();
@@ -513,6 +557,31 @@ int elek_parse(const unsigned char *html, size_t len, unsigned char **out, size_
     size_t tl = 0;
     const lxb_char_t *title = lxb_html_document_title(doc, &tl);
     if (title && tl) { put_u8(&b, 'H'); put_str(&b, title, tl); }
+
+    /* JSON-LD scripts in the head */
+    lxb_dom_node_t *hd = (lxb_dom_node_t *) lxb_html_document_head_element(doc);
+    for (lxb_dom_node_t *h = hd ? hd->first_child : NULL; h; ) {
+        if (h->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            size_t hl = 0, tyl = 0;
+            lxb_dom_element_t *el = lxb_dom_interface_element(h);
+            const lxb_char_t *name = lxb_dom_element_local_name(el, &hl);
+            const lxb_char_t *ty = attr(el, "type", &tyl);
+            if (eq(name, hl, "script") && ty && starts_ci(ty, tyl, "application/ld+json")) {
+                size_t jl = 0;
+                lxb_char_t *t = lxb_dom_node_text_content(h, &jl);
+                if (t) {
+                    put_u8(&b, 'J');
+                    put_str(&b, t, jl);
+                    lxb_dom_document_destroy_text(h->owner_document, t);
+                }
+            } else if (h->first_child && !eq(name, hl, "script") && !eq(name, hl, "style")) {
+                h = h->first_child;
+                continue;
+            }
+        }
+        while (h && h != hd && !h->next) h = h->parent;
+        h = (h && h != hd) ? h->next : NULL;
+    }
 
     lxb_dom_node_t *root = (lxb_dom_node_t *) lxb_html_document_body_element(doc);
     if (!root) root = lxb_dom_document_root(&doc->dom_document);
@@ -528,6 +597,14 @@ int elek_parse(const unsigned char *html, size_t len, unsigned char **out, size_
             int disp = 0;
             if (eq(name, nl, "math")) {
                 math_el(&b, n);
+            } else if (eq(name, nl, "script") && (ty = attr(el, "type", &tyl)) && starts_ci(ty, tyl, "application/ld+json")) {
+                size_t jl = 0;
+                lxb_char_t *t = lxb_dom_node_text_content(n, &jl);
+                if (t) {
+                    put_u8(&b, 'J');
+                    put_str(&b, t, jl);
+                    lxb_dom_document_destroy_text(n->owner_document, t);
+                }
             } else if (eq(name, nl, "script") && (ty = attr(el, "type", &tyl)) && starts_ci(ty, tyl, "math/tex")) {
                 size_t tl = 0;
                 lxb_char_t *t = lxb_dom_node_text_content(n, &tl);
@@ -541,6 +618,8 @@ int elek_parse(const unsigned char *html, size_t len, unsigned char **out, size_
                 put_math(&b, alt, al, disp);
             } else if ((cls = attr(el, "class", &cll)) && (tok_prefix(cls, cll, "MathJax") || tok_prefix(cls, cll, "MJX_Assistive"))) {
                 /* MathJax 2 output next to its <script type="math/tex"> source: the source is used */
+            } else if (eq(name, nl, "sup") && cite_sup(n)) {
+                /* citation mark: not written */
             } else if (!skipped(name, nl)) {
                 open_el(&b, el, name, nl);
                 if (n->first_child) descend = 1;

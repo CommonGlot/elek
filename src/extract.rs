@@ -135,7 +135,8 @@ const BOILER_WORDS: &[&str] = &[
     "sharer", "social", "socials", "related", "recommended", "widget", "widgets", "advert", "advertisement",
     "adsbygoogle", "ads", "ad", "sponsor", "sponsored", "promo", "newsletter", "subscribe", "signup", "login",
     "pagination", "pager", "paging", "toolbar", "skip", "popup", "modal", "overlay", "masthead", "topbar",
-    "tagcloud", "sitemap", "copyright", "rss",
+    "tagcloud", "sitemap", "copyright", "rss", "noprint", "mgid", "revcontent", "zergnet", "criteo", "addtoany",
+    "shareaholic", "dpsp", "crumbs", "actionbar", "tawk", "livechat", "postprofile", "votecell", "yclinks", "votelinks",
 ];
 const BOILER_ROLES: &[&str] =
     &["navigation", "banner", "contentinfo", "complementary", "search", "menu", "menubar", "dialog", "alertdialog", "toolbar"];
@@ -148,7 +149,8 @@ fn in_list(s: &[u8], list: &[&str]) -> bool {
 /// Boilerplate that is never content, whatever its length (cookie and consent dialogs, ads, popups, newsletters).
 const STRONG_WORDS: &[&str] = &[
     "cookie", "cookies", "consent", "gdpr", "cmp", "newsletter", "popup", "modal", "advert", "advertisement",
-    "adsbygoogle", "sponsor", "sponsored", "paywall",
+    "adsbygoogle", "sponsor", "sponsored", "paywall", "tawk", "livechat", "mgid", "revcontent",
+    "zergnet", "criteo",
 ];
 /// Class names of CSS frameworks that hide an element (Bootstrap, Tailwind, WordPress and others).
 const HIDE_CLASSES: &[&str] = &[
@@ -177,20 +179,41 @@ const BOILER_PHRASES: &[&str] = &[
     "catlinks", "metanav", "metalinks", "readnext", "aroundtheweb", "youmaylike", "youmayalsolike",
     "outbrain", "taboola", "relatedposts", "relatedarticles", "morestories", "editorspicks", "trending", "popularposts",
     "byline", "vcard", "entrymeta", "postmeta", "entrydate", "postdate", "postfooter", "authorbox", "authorbio",
-    "spinner", "lightbox", "printbutton",
+    "spinner", "lightbox", "printbutton", "mostread", "mostpopular", "mostviewed", "relatedcontent", "relatedstories",
+    "relatednews", "relatedtopics", "morefrom", "postedin", "filedunder", "categorylist", "authorinfo", "authoravatar",
+    "authormeta", "aboutauthor", "abouttheauthor", "sharebtn", "socialshare", "socialbtn", "sitenav",
+    "topnav", "mainmenu", "mainnav", "pagefooter", "sphinxsidebar", "hotnetworkquestions", "postsignature", "userinfo",
+    "userdetails", "rstotherversions",
 ];
 
 fn phrase_hit(parts: &[&[u8]]) -> bool {
+    static SET: std::sync::OnceLock<HashSet<&'static [u8]>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| BOILER_PHRASES.iter().map(|w| w.as_bytes()).collect());
+    let mut j: Vec<u8> = Vec::with_capacity(48);
     for i in 0..parts.len() {
-        let mut j = String::new();
+        j.clear();
         for k in i..(i + 4).min(parts.len()) {
-            j.push_str(&String::from_utf8_lossy(parts[k]).to_ascii_lowercase());
-            if BOILER_PHRASES.contains(&j.as_str()) {
+            j.extend(parts[k].iter().map(|c| c.to_ascii_lowercase()));
+            if j.len() > 24 {
+                break;
+            }
+            if set.contains(j.as_slice()) {
                 return true;
             }
         }
     }
     false
+}
+
+/// A class or id part is one of the boilerplate words (ASCII case-insensitive).
+fn boiler_word(t: &[u8]) -> bool {
+    static SET: std::sync::OnceLock<HashSet<&'static [u8]>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| BOILER_WORDS.iter().map(|w| w.as_bytes()).collect());
+    if t.iter().any(|c| c.is_ascii_uppercase()) {
+        set.contains(t.to_ascii_lowercase().as_slice())
+    } else {
+        set.contains(t)
+    }
 }
 
 /// Classes of post containers in WordPress, microformats and blog engines: content, whatever else matches
@@ -203,7 +226,7 @@ fn boiler_hit(s: &[u8]) -> bool {
             return true;
         }
         for (i, t) in parts.iter().enumerate() {
-            if t.len() > 16 || !BOILER_WORDS.iter().any(|w| eq_ci(t, w)) {
+            if t.len() > 16 || !boiler_word(t) {
                 continue;
             }
             let prev = if i > 0 { Some(parts[i - 1]) } else { None };
@@ -491,10 +514,12 @@ pub fn page(html: &str, opt: &Options) -> Page {
             }
         };
     }
+    let mut ld: Vec<&[u8]> = Vec::new();
     for e in ev.iter() {
         match e {
+            Ev::Json(j) => ld.push(j),
             Ev::Title(t) => p.title = String::from_utf8_lossy(t).split_whitespace().collect::<Vec<_>>().join(" "),
-            Ev::Open { tag, class, id, role, link, hidden, deferred } => {
+            Ev::Open { tag, class, id, role, link, hidden, deferred, ad } => {
                 if tag == b"br" {
                     cur.text.push('\n');
                     cur.space = false;
@@ -520,7 +545,8 @@ pub fn page(html: &str, opt: &Options) -> Page {
                 let is_main = tag == b"main" || tag == b"article" || role == b"main" || role == b"article"
                     || class_is(class, CONTENT_CLASSES);
                 let header = tag == b"header" || words_hit(class, &["header"]) || words_hit(id, &["header"]);
-                let boiler = in_list(tag, BOILER_TAGS)
+                let boiler = ad
+                    || in_list(tag, BOILER_TAGS)
                     || in_list(role, BOILER_ROLES)
                     || in_list(role, BOILER_ROLES_MORE)
                     || boiler_hit(class)
@@ -530,7 +556,7 @@ pub fn page(html: &str, opt: &Options) -> Page {
                 let pre = tag == b"pre";
                 let page_el = tag == b"body" || tag == b"html";
                 let boiler = boiler && !is_main && !page_el;
-                let strong = boiler && (words_hit(class, STRONG_WORDS) || words_hit(id, STRONG_WORDS));
+                let strong = boiler && (ad || words_hit(class, STRONG_WORDS) || words_hit(id, STRONG_WORDS));
                 let comment = !is_main && !page_el && (words_hit(class, COMMENT_WORDS) || words_hit(id, COMMENT_WORDS));
                 let bidx = if boiler {
                     n_boil += 1;
@@ -685,8 +711,23 @@ pub fn page(html: &str, opt: &Options) -> Page {
                     continue;
                 }
                 let s = String::from_utf8_lossy(t);
+                // icon-font glyphs (a text node of private-use characters only) and the pilcrow of heading
+                // anchors are not text
+                if s.len() <= 16 {
+                    let st = s.trim();
+                    if !st.is_empty() && st.chars().count() <= 3 && st.chars().all(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
+                        || (d.link > 0 && st == "\u{B6}")
+                    {
+                        continue;
+                    }
+                }
                 if d.pre > 0 {
-                    cur.text.push_str(&s);
+                    // zero-width spaces and byte-order marks are never shown
+                    if s.contains(['\u{200B}', '\u{FEFF}']) {
+                        cur.text.push_str(&s.replace(['\u{200B}', '\u{FEFF}'], ""));
+                    } else {
+                        cur.text.push_str(&s);
+                    }
                     if d.link > 0 {
                         cur.link_chars += s.chars().filter(|c| !c.is_whitespace()).count();
                     }
@@ -696,6 +737,7 @@ pub fn page(html: &str, opt: &Options) -> Page {
                 for c in s.chars() {
                     if c.is_whitespace() {
                         cur.space = true;
+                    } else if c == '\u{200B}' || c == '\u{FEFF}' {
                     } else {
                         if cur.space && !cur.text.is_empty() && !cur.text.ends_with('\n') {
                             cur.text.push(' ');
@@ -735,6 +777,29 @@ pub fn page(html: &str, opt: &Options) -> Page {
             }
         }
     }
+    // the text in the page's JSON-LD (articleBody, forum and Q&A posts) when the page shows little of it:
+    // pages that render their text by script, or show a teaser of an article the markup holds in full
+    let good: usize = p.blocks.iter().filter(|b| b.class == Class::Good).map(|b| b.chars).sum();
+    let raw: usize = ld.iter().map(|j| j.len()).sum();
+    if let Some(body) = if raw >= 500 && (good < 200 || raw >= 2 * good) { ld_text(&ld) } else { None } {
+        let n: usize = body.iter().map(|l| l.chars().count()).sum();
+        if n >= 500 && (good < 200 || n >= 2 * good) {
+            // a near-empty page gets the JSON-LD text; a page with text keeps it and gets the lines it lacks
+            let have: String = if good < 200 {
+                for b in p.blocks.iter_mut() {
+                    b.class = Class::Bad;
+                }
+                String::new()
+            } else {
+                p.blocks.iter().filter(|b| b.class == Class::Good).map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n")
+            };
+            for l in body {
+                if have.is_empty() || !have.contains(l.as_str()) {
+                    p.blocks.push(text_block(l));
+                }
+            }
+        }
+    }
     if debug() {
         for b in &p.blocks {
             let t: String = b.text.chars().take(70).collect();
@@ -744,6 +809,128 @@ pub fn page(html: &str, opt: &Options) -> Page {
     }
     p.parents = Vec::new();
     p
+}
+
+/// A good paragraph block made from plain text (JSON-LD text).
+fn text_block(text: String) -> Block {
+    let (u, chars) = units(&text);
+    Block {
+        kind: Kind::Para, quote: 0, lang: String::new(), th: false, text, chars, link_chars: 0, units: u,
+        boiler: false, main: true, heading: false, pre: false, boil_anc: Vec::new(), hidden: false, strong: false,
+        deferred: false, row: 0, table: 0, cells: false, elem: 0, comment: false, base: Class::Good, class: Class::Good,
+    }
+}
+
+/// Schema.org types whose "text" is a post: forum threads, Q&A pages, comments, reviews.
+const LD_POSTS: &[&str] = &[
+    "DiscussionForumPosting", "SocialMediaPosting", "Question", "Answer", "Comment", "BlogPosting", "Article",
+    "NewsArticle", "Review",
+];
+
+/// Main text held in JSON-LD scripts, as paragraphs: the longest articleBody, or the posts of a forum or Q&A page
+/// (text of DiscussionForumPosting, Question, Answer, Comment, ...), whichever is longer.
+fn ld_text(scripts: &[&[u8]]) -> Option<Vec<String>> {
+    fn walk(v: &serde_json::Value, body: &mut String, posts: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                let is_post = match m.get("@type") {
+                    Some(serde_json::Value::String(t)) => LD_POSTS.contains(&t.as_str()),
+                    Some(serde_json::Value::Array(a)) => a.iter().any(|t| t.as_str().is_some_and(|t| LD_POSTS.contains(&t))),
+                    _ => false,
+                };
+                for (k, x) in m {
+                    match (k.as_str(), x) {
+                        ("articleBody", serde_json::Value::String(t)) => {
+                            if t.len() > body.len() {
+                                *body = t.clone();
+                            }
+                        }
+                        ("text", serde_json::Value::String(t)) if is_post => {
+                            if !posts.contains(t) {
+                                posts.push(t.clone());
+                            }
+                        }
+                        _ => walk(x, body, posts),
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, body, posts)),
+            _ => {}
+        }
+    }
+    let (mut body, mut posts) = (String::new(), Vec::new());
+    for j in scripts {
+        if memchr::memmem::find(j, b"articleBody").is_none() && memchr::memmem::find(j, b"\"text\"").is_none() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(j) {
+            walk(&v, &mut body, &mut posts);
+        }
+    }
+    let joined = posts.join("\n");
+    let t = if joined.len() > body.len() { joined } else { body };
+    let lines: Vec<String> = strip_markup(&t)
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines)
+    }
+}
+
+/// HTML in JSON-LD text to plain text: tags go (block ends become line breaks), common entities are decoded.
+fn strip_markup(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(['<', '&']) {
+        o.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if rest.starts_with('<') {
+            match rest.find('>') {
+                Some(j) if j < 1000 => {
+                    let tag = rest[1..j].trim_start_matches('/').to_ascii_lowercase();
+                    let name: String = tag.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+                    if matches!(name.as_str(), "br" | "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr" | "blockquote") {
+                        o.push('\n');
+                    }
+                    rest = &rest[j + 1..];
+                }
+                _ => {
+                    o.push('<');
+                    rest = &rest[1..];
+                }
+            }
+        } else {
+            let end = rest[1..].find(';').map(|j| j + 1).filter(|&j| j <= 10);
+            let ent = end.map(|j| &rest[1..j]);
+            let c = match ent {
+                Some("amp") => Some('&'),
+                Some("lt") => Some('<'),
+                Some("gt") => Some('>'),
+                Some("quot") => Some('"'),
+                Some("apos") => Some('\''),
+                Some("nbsp") => Some(' '),
+                Some(e) if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32),
+                Some(e) if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            match (c, end) {
+                (Some(c), Some(j)) => {
+                    o.push(c);
+                    rest = &rest[j + 1..];
+                }
+                _ => {
+                    o.push('&');
+                    rest = &rest[1..];
+                }
+            }
+        }
+    }
+    o.push_str(rest);
+    o
 }
 
 /// ELEK_DEBUG=1: print every block with its decision to stderr
@@ -1451,6 +1638,33 @@ if x:
         let t = ex(html);
         assert!(t.contains("nine in the morning") && t.contains("Guided tours"), "{t}");
         assert!(!t.contains("oracle"), "{t}");
+    }
+
+    #[test]
+    fn ruby_media_citations_icons_ads() {
+        let html = r##"<body><article>
+            <p>The word <ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby> means Chinese characters, and it is written with two of them.</p>
+            <p>The gene TEL1<sup class="reference"><a href="#cite_note-1">[1]</a></sup> is studied in yeast<sup><a href="#n2">2, 3</a></sup> and in x<sup>2</sup> mice.</p>
+            <video src="a.mp4">Your browser does not support the video element at all.</video>
+            <h2>Install<a class="headerlink" href="#install">¶</a></h2>
+            <p><span class="icon"></span>Call us any day of the week, the shop is open from nine to five o'clock.</p>
+            <p>Zero​width spaces are removed from this sentence about the opening hours of the shop.</p>
+            </article><div data-ad-slot="123"><p>Buy the best cheap watches online today with free shipping to every country in the world.</p></div></body>"##;
+        let t = ex(html);
+        assert!(t.contains("The word 漢字 means") && !t.contains("かんじ"), "{t}");
+        assert!(t.contains("TEL1 is studied in yeast and in x2 mice"), "{t}");
+        assert!(!t.contains("browser does not support") && !t.contains('\u{B6}') && !t.contains('\u{E80D}'), "{t}");
+        assert!(t.contains("Zerowidth") && !t.contains("watches"), "{t}");
+    }
+
+    #[test]
+    fn json_ld_article_body() {
+        let html = r##"<html><head><script type="application/ld+json">{"@context":"https://schema.org","@type":"NewsArticle",
+            "headline":"Rain","articleBody":"<p>Heavy rain fell over the city on Monday &amp; Tuesday, and several streets near the river were closed for hours.</p><p>The weather service expects more rain later this week, with strong winds along the coast and cooler nights in the hills.</p><p>Schools stayed open, but buses ran late in the morning, and the city asked people to avoid the old bridge until Wednesday evening at least.</p><p>Shops in the old town opened later than usual, and the river level is checked every hour by the fire service.</p><p>Farmers in the valley said the rain came at a good time for the fields after a long and dry summer.</p>"}</script></head>
+            <body><div id="app"><p>Loading the article for you, please wait.</p></div></body></html>"##;
+        let t = ex(html);
+        assert!(t.starts_with("Heavy rain fell over the city on Monday & Tuesday"), "{t}");
+        assert!(t.contains("\nThe weather service") && !t.contains("Loading"), "{t}");
     }
 
     #[test]

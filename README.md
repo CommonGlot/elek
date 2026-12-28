@@ -32,8 +32,11 @@ Main-text extraction from web pages, for every language.
   Share, login and search boxes, bylines, "you may also like" lists and similar chrome names are dropped.
   Page-builder names (`elementor-widget`) and wrapper names do not count as boilerplate; blog post containers
   (`hentry`, `entry-content`) count as content.
-- Hidden text (`hidden`, `d-none`, `sr-only` and similar) is dropped. `noscript` text is used only when the page
-  is otherwise empty.
+- Hidden text (`hidden`, `d-none`, `sr-only`, `font-size:0` and similar) is dropped. `noscript` text is used only
+  when the page is otherwise empty.
+- Not text: ruby annotations (`rt`, `rp`), audio and video fallback text, citation marks (`<sup><a>[1]</a></sup>`),
+  icon-font glyphs, zero-width spaces, ad slots (`data-ad`).
+- JSON-LD: the `articleBody` or the forum and Q&A posts of a page are used when the page shows little of that text.
 - Listing pages (job boards, catalogues, search results) keep their repeated items.
 - Data tables keep all rows, numbers included. Calendars and layout tables do not count as data.
 - Code blocks are kept when they are not link lists.
@@ -42,7 +45,8 @@ Main-text extraction from web pages, for every language.
 - Site repeats: in a batch, short blocks found on many pages of the same host are dropped.
 - Fallbacks for pages that would come out empty: short blocks, then hidden text (pages filled by scripts),
   then long link blocks (index pages of blogs and news sites).
-- WARC reading and charset detection are built in.
+- WARC reading and charset detection are built in. A page that is valid UTF-8 is read as UTF-8, whatever charset
+  it declares.
 
 ## Install
 
