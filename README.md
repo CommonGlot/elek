@@ -90,7 +90,7 @@ own `evaluate.py` (`bench/wcxb.py`), default settings of each tool:
 | | test F1 | dev F1 | ms/page |
 |---|---|---|---|
 | rs-trafilatura | 0.884 | 0.844 | 36–82 |
-| elek | 0.873 | 0.839 | 3–4 |
+| elek | 0.874 | 0.839 | 3–4 |
 | Atlantic-CC extractor | 0.821 | 0.804 | 9–10 |
 | Trafilatura | 0.819 | 0.776 | 102–125 |
 | Resiliparse | 0.791 | 0.771 | 7–8 |
@@ -98,7 +98,7 @@ own `evaluate.py` (`bench/wcxb.py`), default settings of each tool:
 - rs-trafilatura is ahead on collection and documentation pages. elek is ahead on forum and product pages.
 - rs-trafilatura is by the author of WCXB.
 
-Common Crawl (`bench/cc_compare.py`): 4 WARC files of CC-MAIN-2026-51, 92,382 HTML pages with a page language.
+Common Crawl (`bench/cc_compare.py`): 4 WARC files of CC-MAIN-2026-51, 92,381 HTML pages with a page language.
 The page language is GlotLID v4's best natural-language label on the text of all methods.
 Shares of extracted characters: "repeated" = lines found on 3+ pages, "short" = lines under 5 words without a
 sentence end (menus, link lists), "off-lang" = lines of 20+ letters that GlotLID v4 labels with another natural
@@ -106,14 +106,14 @@ language than the page's (code, tables and numbers are kept and not counted).
 
 | | empty % | chars/page | repeated % | short % | off-lang % | ms/page |
 |---|---|---|---|---|---|---|
-| elek | 5.7 | 3010 | 1.9 | 6.8 | 5.2 | 5.3 |
+| elek | 5.7 | 2998 | 1.9 | 6.8 | 4.7 | 4.8 |
 | rs-trafilatura | 0.0 | 2847 | 2.8 | 10.5 | 3.9 | 60 |
 | Atlantic-CC extractor | 3.0 | 3722 | 3.7 | 11.0 | 6.6 | 6.2 |
-| Trafilatura, FineWeb-2 settings (`favor_precision=True`) | 9.3 | 2550 | 2.3 | 5.4 | 4.2 | 136 |
+| Trafilatura, FineWeb-2 settings (`favor_precision=True`) | 9.3 | 2549 | 2.3 | 5.4 | 4.2 | 136 |
 | Resiliparse | 3.8 | 3339 | 3.7 | 11.6 | 5.6 | 5.9 |
 
-- Pages in languages outside the top 30 (3,033 pages): elek 9.1% empty, 5.5% short, 11.7% off-lang;
-  rs-trafilatura 0.1%, 10.5%, 12.8%; Atlantic-CC 4.0%, 10.6%, 14.6%; Trafilatura 12.0%, 6.0%, 10.8%.
+- Pages in languages outside the top 30 (3,030 pages): elek 9.2% empty, 5.5% short, 11.7% off-lang;
+  rs-trafilatura 0.1%, 10.5%, 12.8%; Atlantic-CC 4.0%, 10.6%, 14.6%; Trafilatura 11.9%, 6.0%, 10.8%.
 - elek returns more empty pages than rs-trafilatura and the Atlantic-CC extractor. Some are pages with only menus.
 
 ## Credits
