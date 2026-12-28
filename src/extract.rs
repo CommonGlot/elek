@@ -1442,6 +1442,18 @@ if x:
     }
 
     #[test]
+    fn zero_font_size_is_hidden() {
+        let html = r#"<body><article>
+            <p>The museum opens at nine in the morning and closes at six, every day of the week except Mondays.</p>
+            <p>Tickets cost twelve euros for adults, and children under twelve years of age get in for free.</p>
+            <div style="font-size:0"><span style="font-size: 15px">Guided tours start every hour from the main hall, and they last about forty minutes.</span></div>
+            </article><table><tr><td><span style="font-size:0px; line-height:0px;">seer . oracle . medium . healer . psychic . horoscope . tarot . fortune teller . palm reading</span></td></tr></table></body>"#;
+        let t = ex(html);
+        assert!(t.contains("nine in the morning") && t.contains("Guided tours"), "{t}");
+        assert!(!t.contains("oracle"), "{t}");
+    }
+
+    #[test]
     fn markdown_quotes_terms_code_language_emphasis() {
         let html = r#"<body><article>
             <p>I tried the fix from the first answer and it works on my machine, <strong>but not</strong> on the <em>server</em> yet.</p>

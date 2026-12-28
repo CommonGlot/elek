@@ -5,7 +5,7 @@
  *   'O' str str str str u8   element open: tag, class, id, role, flags
  *   'C'              element close
  *   'T' str          text node
- * flags: 1 = <a> with href, 2 = hidden (hidden attribute, aria-hidden=true, display:none, visibility:hidden),
+ * flags: 1 = <a> with href, 2 = hidden (hidden attribute, aria-hidden=true, display:none, visibility:hidden, font-size:0),
  *        4 = deferred (hidden attribute, noscript)
  * Math becomes text in TeX, $...$ inline and $$...$$ for display math: <math> from its TeX annotation (MathML,
  * KaTeX), its alttext, or else converted from presentation MathML; MathJax 2 <script type="math/tex"> from its
@@ -83,6 +83,44 @@ static int hidden_style(const lxb_char_t *s, size_t n) {
     return has_ci(tmp, k, "display:none") || has_ci(tmp, k, "visibility:hidden");
 }
 
+/* font-size of an inline style without spaces: 0 = none given, 1 = zero, 2 = other */
+static int font_size(const lxb_char_t *s, size_t n) {
+    lxb_char_t tmp[512];
+    size_t k = 0;
+    for (size_t i = 0; i < n && k < sizeof tmp; i++)
+        if (s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r') tmp[k++] = s[i] | 0x20;
+    for (size_t i = 0; i + 10 <= k; i++) {
+        if (memcmp(tmp + i, "font-size:", 10) != 0) continue;
+        size_t j = i + 10;
+        while (j < k && (tmp[j] == '0' || tmp[j] == '.')) j++;
+        if (j == i + 10) return 2;
+        if (j < k && tmp[j] >= '1' && tmp[j] <= '9') return 2;
+        return 1;
+    }
+    return 0;
+}
+
+/* text in font-size 0 is hidden (keyword stuffing), unless a descendant sets its own font size again
+   (inline-block layouts set 0 on the row and the real size on each cell) */
+static int zero_font(lxb_dom_element_t *el, const lxb_char_t *st, size_t sl) {
+    if (font_size(st, sl) != 1) return 0;
+    lxb_dom_node_t *root = lxb_dom_interface_node(el), *n = root->first_child;
+    int seen = 0;
+    while (n && seen < 5000) {
+        seen++;
+        if (n->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            size_t l;
+            const lxb_char_t *v = lxb_dom_element_get_attribute(lxb_dom_interface_element(n), (const lxb_char_t *) "style", 5, &l);
+            if (v && l && font_size(v, l) == 2) return 0;
+        }
+        if (n->first_child) { n = n->first_child; continue; }
+        while (n != root && !n->next) n = n->parent;
+        if (n == root) break;
+        n = n->next;
+    }
+    return 1;
+}
+
 static const lxb_char_t *attr(lxb_dom_element_t *el, const char *name, size_t *len) {
     const lxb_char_t *v = lxb_dom_element_get_attribute(el, (const lxb_char_t *) name, strlen(name), len);
     if (!v) *len = 0;
@@ -103,7 +141,7 @@ static void open_el(buf_t *b, lxb_dom_element_t *el, const lxb_char_t *name, siz
     const lxb_char_t *ah = attr(el, "aria-hidden", &al);
     if (ah && eq(ah, al, "true")) flags |= 2;
     const lxb_char_t *st = attr(el, "style", &sl);
-    if (st && sl && hidden_style(st, sl)) flags |= 2;
+    if (st && sl && (hidden_style(st, sl) || zero_font(el, st, sl))) flags |= 2;
     put_u8(b, 'O');
     put_str(b, name, nlen);
     put_str(b, c, cl);
