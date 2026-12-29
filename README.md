@@ -41,6 +41,8 @@ Main-text extraction from web pages, for every language.
 - Data tables keep all rows, numbers included. Calendars and layout tables do not count as data.
 - Code blocks are kept when they are not link lists.
 - Comments are dropped when the page has its own text (`comments=True` keeps them).
+- Forum and Q&A posts marked with schema.org (`DiscussionForumPosting`, `Question`, `Answer`, `Review`) are content.
+  Comments inside them stay comments. Replies marked `Comment` next to such a post count as posts (vBulletin).
 - Headings left without text below them are dropped.
 - Site repeats: in a batch, short blocks found on many pages of the same host are dropped.
 - Fallbacks for pages that would come out empty: short blocks, then hidden text (pages filled by scripts),
@@ -90,7 +92,7 @@ own `evaluate.py` (`bench/wcxb.py`), default settings of each tool:
 | | test F1 | dev F1 | ms/page |
 |---|---|---|---|
 | rs-trafilatura | 0.884 | 0.844 | 36–82 |
-| elek | 0.874 | 0.839 | 3–4 |
+| elek | 0.875 | 0.839 | 3–4 |
 | Atlantic-CC extractor | 0.821 | 0.804 | 9–10 |
 | Trafilatura | 0.819 | 0.776 | 102–125 |
 | Resiliparse | 0.791 | 0.771 | 7–8 |
@@ -106,15 +108,17 @@ language than the page's (code, tables and numbers are kept and not counted).
 
 | | empty % | chars/page | repeated % | short % | off-lang % | ms/page |
 |---|---|---|---|---|---|---|
-| elek | 5.7 | 2998 | 1.9 | 6.8 | 4.7 | 4.8 |
+| elek | 5.7 | 2981 | 1.9 | 6.5 | 4.7 | 4.7 |
 | rs-trafilatura | 0.0 | 2847 | 2.8 | 10.5 | 3.9 | 60 |
 | Atlantic-CC extractor | 3.0 | 3722 | 3.7 | 11.0 | 6.6 | 6.2 |
 | Trafilatura, FineWeb-2 settings (`favor_precision=True`) | 9.3 | 2549 | 2.3 | 5.4 | 4.2 | 136 |
 | Resiliparse | 3.8 | 3339 | 3.7 | 11.6 | 5.6 | 5.9 |
 
-- Pages in languages outside the top 30 (3,030 pages): elek 9.2% empty, 5.5% short, 11.7% off-lang;
-  rs-trafilatura 0.1%, 10.5%, 12.8%; Atlantic-CC 4.0%, 10.6%, 14.6%; Trafilatura 11.9%, 6.0%, 10.8%.
+- Pages in languages outside the top 30 (3,028 pages): elek 9.2% empty, 5.3% short, 11.6% off-lang;
+  rs-trafilatura 0.1%, 10.5%, 12.8%; Atlantic-CC 4.0%, 10.6%, 14.5%; Trafilatura 11.9%, 6.0%, 10.8%.
 - elek returns more empty pages than rs-trafilatura and the Atlantic-CC extractor. Some are pages with only menus.
+- Forum pages (415 pages; posts found by the markup of XenForo, vBulletin, phpBB, Invision, SMF, MyBB, Discuz,
+  Discourse or schema.org): share of post sentences kept: elek 0.88, Atlantic-CC 0.86, rs-trafilatura 0.69.
 
 ## Credits
 

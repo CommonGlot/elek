@@ -7,7 +7,9 @@
  *   'T' str          text node
  *   'J' str          content of a <script type="application/ld+json">
  * flags: 1 = <a> with href, 2 = hidden (hidden attribute, aria-hidden=true, display:none, visibility:hidden, font-size:0),
- *        4 = deferred (hidden attribute, noscript), 8 = ad slot (data-ad, data-ad-slot, data-advertisement, data-text-ad)
+ *        4 = deferred (hidden attribute, noscript), 8 = ad slot (data-ad, data-ad-slot, data-advertisement, data-text-ad),
+ *        16 = a post in schema.org microdata (itemtype DiscussionForumPosting, Answer, Question, Review, ...)
+ *        32 = a comment in schema.org microdata (itemtype Comment, UserComments)
  * Math becomes text in TeX, $...$ inline and $$...$$ for display math: <math> from its TeX annotation (MathML,
  * KaTeX), its alttext, or else converted from presentation MathML; MathJax 2 <script type="math/tex"> from its
  * content (its rendered spans are skipped); formula images from their alt text.
@@ -131,6 +133,18 @@ static const lxb_char_t *attr(lxb_dom_element_t *el, const char *name, size_t *l
     return v;
 }
 
+/* schema.org types written by people: 1 = forum posts, questions and answers, reviews; 2 = comments */
+static int post_type(const lxb_char_t *v, size_t n) {
+    static const char *T[] = {"DiscussionForumPosting", "SocialMediaPosting", "/Answer", "/Question", "/Review", "/Comment",
+                              "/UserComments", NULL};
+    for (int k = 0; T[k]; k++) {
+        size_t m = strlen(T[k]);
+        for (size_t i = 0; i + m <= n; i++)
+            if (memcmp(v + i, T[k], m) == 0 && (i + m == n || v[i + m] == ' ' || v[i + m] == '"')) return k < 5 ? 1 : 2;
+    }
+    return 0;
+}
+
 static void open_el(buf_t *b, lxb_dom_element_t *el, const lxb_char_t *name, size_t nlen) {
     size_t cl, il, rl, hl, al, sl;
     const lxb_char_t *c = attr(el, "class", &cl);
@@ -150,7 +164,13 @@ static void open_el(buf_t *b, lxb_dom_element_t *el, const lxb_char_t *name, siz
         size_t an = 0;
         const lxb_char_t *a = lxb_dom_attr_local_name(at, &an);
         if (an >= 7 && a[0] == 'd' && a[4] == '-' && (eq(a, an, "data-ad") || eq(a, an, "data-ad-slot")
-            || eq(a, an, "data-advertisement") || eq(a, an, "data-text-ad"))) { flags |= 8; break; }
+            || eq(a, an, "data-advertisement") || eq(a, an, "data-text-ad"))) flags |= 8;
+        else if (an == 8 && eq(a, an, "itemtype")) {
+            size_t vl = 0;
+            const lxb_char_t *v = lxb_dom_attr_value(at, &vl);
+            int t = v ? post_type(v, vl) : 0;
+            if (t) flags |= t == 1 ? 16 : 32;
+        }
     }
     put_u8(b, 'O');
     put_str(b, name, nlen);

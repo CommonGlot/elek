@@ -25,7 +25,7 @@ impl Drop for Events {
 
 pub enum Ev<'a> {
     Title(&'a [u8]),
-    Open { tag: &'a [u8], class: &'a [u8], id: &'a [u8], role: &'a [u8], link: bool, hidden: bool, deferred: bool, ad: bool },
+    Open { tag: &'a [u8], class: &'a [u8], id: &'a [u8], role: &'a [u8], link: bool, hidden: bool, deferred: bool, ad: bool, post: bool, citem: bool },
     Close,
     Text(&'a [u8]),
     /// JSON-LD script
@@ -91,7 +91,7 @@ impl<'a> Iterator for EvIter<'a> {
                 let role = self.s();
                 let f = self.b[self.i];
                 self.i += 1;
-                Ev::Open { tag, class, id, role, link: f & 1 != 0, hidden: f & 2 != 0, deferred: f & 4 != 0, ad: f & 8 != 0 }
+                Ev::Open { tag, class, id, role, link: f & 1 != 0, hidden: f & 2 != 0, deferred: f & 4 != 0, ad: f & 8 != 0, post: f & 16 != 0, citem: f & 32 != 0 }
             }
         })
     }

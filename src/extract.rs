@@ -71,6 +71,10 @@ pub struct Block {
     pub elem: u32,
     /// inside a comment section
     pub comment: bool,
+    /// inside a post in schema.org microdata (forum post, question, answer, review): kept like main text
+    pub post: bool,
+    /// inside a schema.org comment item outside any post: a reply when the page has posts (vBulletin)
+    pub citem: bool,
     /// class before context (for debugging)
     pub base: Class,
     pub class: Class,
@@ -328,6 +332,11 @@ struct Depth {
     link: u32,
     skip: u32,
     quote: u32,
+    post: u32,
+    /// comment containers opened inside a post (comments under an answer): comments again
+    cin: u32,
+    /// schema.org comment items outside any post
+    citem: u32,
 }
 
 struct Frame {
@@ -347,6 +356,12 @@ struct Frame {
     link: bool,
     skip: bool,
     quote: bool,
+    /// a post in schema.org microdata: never a dropped comment
+    post: bool,
+    /// a comment container inside a post
+    cin: bool,
+    /// a schema.org comment item outside any post
+    citem: bool,
     bidx: Option<u32>,
 }
 
@@ -420,13 +435,15 @@ fn flush(cur: &mut Cur, d: &Depth, boil: &[u32], rt: (u32, u32), elem: u32, kind
             heading: d.heading > 0,
             pre: d.pre > 0,
             boil_anc: boil.to_vec(),
-            hidden: d.hidden > 0,
+            hidden: d.hidden > 0 && (d.post == 0 || d.cin > 0), // answers in FAQ accordions are collapsed, not hidden
             strong: d.strong > 0,
             row: rt.0,
             table: rt.1,
             cells: false,
             elem,
-            comment: d.comment > 0,
+            comment: d.comment > 0 && (d.post == 0 || d.cin > 0),
+            post: d.post > 0 && d.cin == 0,
+            citem: d.citem > 0 && d.post == 0,
             deferred: d.deferred > 0,
             base: Class::Bad,
             class: Class::Bad,
@@ -519,12 +536,12 @@ pub fn page(html: &str, opt: &Options) -> Page {
         match e {
             Ev::Json(j) => ld.push(j),
             Ev::Title(t) => p.title = String::from_utf8_lossy(t).split_whitespace().collect::<Vec<_>>().join(" "),
-            Ev::Open { tag, class, id, role, link, hidden, deferred, ad } => {
+            Ev::Open { tag, class, id, role, link, hidden, deferred, ad, post, citem } => {
                 if tag == b"br" {
                     cur.text.push('\n');
                     cur.space = false;
                     let eid = stack.last().map(|f| f.eid).unwrap_or(0);
-                    stack.push(Frame { mark: 0, strong: false, eid, deferred: false, comment: false, rt: 0, block: false, boiler: false, main: false, heading: false, pre: false, hidden: false, link: false, skip: false, quote: false, bidx: None });
+                    stack.push(Frame { mark: 0, strong: false, eid, deferred: false, comment: false, rt: 0, block: false, boiler: false, main: false, heading: false, pre: false, hidden: false, link: false, skip: false, quote: false, post: false, cin: false, citem: false, bidx: None });
                     continue;
                 }
                 let hidden = hidden || class_is(class, HIDE_CLASSES);
@@ -557,7 +574,7 @@ pub fn page(html: &str, opt: &Options) -> Page {
                 let page_el = tag == b"body" || tag == b"html";
                 let boiler = boiler && !is_main && !page_el;
                 let strong = boiler && (ad || words_hit(class, STRONG_WORDS) || words_hit(id, STRONG_WORDS));
-                let comment = !is_main && !page_el && (words_hit(class, COMMENT_WORDS) || words_hit(id, COMMENT_WORDS));
+                let comment = !is_main && !post && !page_el && (words_hit(class, COMMENT_WORDS) || words_hit(id, COMMENT_WORDS));
                 let bidx = if boiler {
                     n_boil += 1;
                     strong_boil.push(strong);
@@ -622,7 +639,7 @@ pub fn page(html: &str, opt: &Options) -> Page {
                     n_rt += 1;
                     if rt == 1 { rows.push(n_rt) } else { tables.push(n_rt); rows.push(0) }
                 }
-                let f = Frame { mark, strong, eid, deferred, comment, rt, block, boiler, main: is_main, heading, pre, hidden, link, skip, quote: tag == b"blockquote", bidx };
+                let f = Frame { mark, strong, eid, deferred, comment, rt, block, boiler, main: is_main, heading, pre, hidden, link, skip, quote: tag == b"blockquote", post, cin: comment && d.post > 0, citem: citem && d.post == 0 && d.citem == 0, bidx };
                 if f.strong { d.strong += 1 }
                 if f.deferred { d.deferred += 1 }
                 if f.comment { d.comment += 1 }
@@ -633,6 +650,9 @@ pub fn page(html: &str, opt: &Options) -> Page {
                 if f.hidden { d.hidden += 1 }
                 if f.skip { d.skip += 1 }
                 if f.quote { d.quote += 1 }
+                if f.post { d.post += 1 }
+                if f.cin { d.cin += 1 }
+                if f.citem { d.citem += 1 }
                 if f.link { d.link += 1 }
                 stack.push(f);
             }
@@ -703,6 +723,9 @@ pub fn page(html: &str, opt: &Options) -> Page {
                     if f.hidden { d.hidden -= 1 }
                     if f.skip { d.skip -= 1 }
                     if f.quote { d.quote -= 1 }
+                    if f.post { d.post -= 1 }
+                    if f.cin { d.cin -= 1 }
+                    if f.citem { d.citem -= 1 }
                     if f.link { d.link -= 1 }
                 }
             }
@@ -760,6 +783,13 @@ pub fn page(html: &str, opt: &Options) -> Page {
     if opt.tables {
         merge_rows(&mut p.blocks, opt);
     }
+    // replies marked as comments beside a marked post (vBulletin): posts, like the first one
+    if p.blocks.iter().any(|b| b.post) {
+        for b in p.blocks.iter_mut().filter(|b| b.citem) {
+            b.post = true;
+            b.comment = false;
+        }
+    }
     classify(&mut p.blocks, &p.parents, opt, 0);
     // pages that show their text only after scripts run (streamed React pages, noscript copies for crawlers):
     // hidden text, if nothing visible is left or the hidden text holds far more good text than the visible page
@@ -803,8 +833,8 @@ pub fn page(html: &str, opt: &Options) -> Page {
     if debug() {
         for b in &p.blocks {
             let t: String = b.text.chars().take(70).collect();
-            eprintln!("{:?} base={:?} u={:.0} ld={:.2} boil={} strong={} hid={} main={} | {}", b.class, b.base, b.units,
-                b.link_chars as f32 / b.chars.max(1) as f32, b.boiler, b.strong, b.hidden, b.main, t.replace('\n', " "));
+            eprintln!("{:?} base={:?} u={:.0} ld={:.2} boil={} strong={} hid={} main={} com={} | {}", b.class, b.base, b.units,
+                b.link_chars as f32 / b.chars.max(1) as f32, b.boiler, b.strong, b.hidden, b.main, b.comment, t.replace('\n', " "));
         }
     }
     p.parents = Vec::new();
@@ -817,7 +847,7 @@ fn text_block(text: String) -> Block {
     Block {
         kind: Kind::Para, quote: 0, lang: String::new(), th: false, text, chars, link_chars: 0, units: u,
         boiler: false, main: true, heading: false, pre: false, boil_anc: Vec::new(), hidden: false, strong: false,
-        deferred: false, row: 0, table: 0, cells: false, elem: 0, comment: false, base: Class::Good, class: Class::Good,
+        deferred: false, row: 0, table: 0, cells: false, elem: 0, comment: false, post: false, citem: false, base: Class::Good, class: Class::Good,
     }
 }
 
@@ -1016,7 +1046,8 @@ fn repeated_items(blocks: &mut [Block], parents: &[u32], show_hidden: u8, ratio:
     };
     let mut changed = false;
     for b in blocks.iter_mut() {
-        if b.class != Class::Good && ok(b) && b.units >= 2.0 && item_of(b.elem).is_some() {
+        // link lines inside an item (post numbers, dates, attachments) stay out
+        if b.class != Class::Good && ok(b) && b.units >= 2.0 && (b.units >= 8.0 || 2 * b.link_chars <= b.chars) && item_of(b.elem).is_some() {
             b.class = Class::Good;
             changed = true;
         }
@@ -1073,7 +1104,7 @@ fn content_root(blocks: &mut [Block], parents: &[u32], o: &Options, show_hidden:
             {
                 b.class = Class::Good;
             }
-        } else if b.class == Class::Good && b.units < o.boiler_units && !(o.comments && b.comment) {
+        } else if b.class == Class::Good && b.units < o.boiler_units && !(o.comments && b.comment) && !(b.post && b.units >= 6.0) {
             b.class = Class::Bad;
         }
     }
@@ -1268,7 +1299,7 @@ fn classify(blocks: &mut [Block], parents: &[u32], o: &Options, show_hidden: u8)
     let main_chars: usize = blocks.iter().filter(|b| b.class == Class::Good && b.main).map(|b| b.chars).sum();
     if good_chars > 0 && main_chars as f32 >= 0.6 * good_chars as f32 {
         for b in blocks.iter_mut() {
-            if b.class == Class::Good && !b.main && b.units < o.boiler_units && !(o.comments && b.comment) {
+            if b.class == Class::Good && !b.main && b.units < o.boiler_units && !(o.comments && b.comment) && !(b.post && b.units >= 6.0) {
                 b.class = Class::Bad;
             }
         }
@@ -1665,6 +1696,31 @@ if x:
         let t = ex(html);
         assert!(t.starts_with("Heavy rain fell over the city on Monday & Tuesday"), "{t}");
         assert!(t.contains("\nThe weather service") && !t.contains("Loading"), "{t}");
+    }
+
+    #[test]
+    fn schema_posts_and_comments() {
+        // vBulletin: replies are schema Comment items beside the first post and carry "comment" classes
+        let html = r##"<body><ul class="thread">
+            <li class="b-post js-comment-entry" itemscope itemtype="https://schema.org/DiscussionForumPosting"><a href="/p1">#1</a>
+            <div itemprop="text">I bought new speakers for the living room last week and the sound is much better than before.</div></li>
+            <li class="b-post js-comment-entry" itemscope itemtype="https://schema.org/Comment"><a href="/p2">#2</a>
+            <div itemprop="text">Which amplifier do you use with them? Mine sounds thin at low volume in a small room.</div></li>
+            <li class="b-post js-comment-entry" itemscope itemtype="https://schema.org/Comment"><a href="/p3">#3</a>
+            <div itemprop="text">Place them a little away from the wall and the bass gets much fuller, at least in my flat.</div></li>
+            </ul></body>"##;
+        let t = ex(html);
+        assert!(t.contains("Which amplifier") && t.contains("away from the wall"), "{t}");
+        assert!(!t.contains("#2"), "{t}");
+        // StackExchange: comments inside an answer stay comments
+        let html = r##"<body><div itemscope itemtype="https://schema.org/Question"><div itemprop="text"><p>Is this sentence correct, or should the verb come before the subject in a question like this one here?</p></div>
+            <div class="comments"><ul><li itemscope itemtype="https://schema.org/Comment"><span itemprop="text">I do not see a problem with the sentence at all, it reads fine to me.</span></li></ul></div></div>
+            <div itemscope itemtype="https://schema.org/Answer"><div itemprop="text"><p>The sentence is correct as it is. In a statement the subject comes first, and the verb follows it directly.</p>
+            <p>In a question the order changes, so you would write the verb first and then the subject of the sentence.</p>
+            <p>Both orders are common in older texts and in poems, where the writer moves words for the sound of the line.</p></div></div></body>"##;
+        let t = ex(html);
+        assert!(t.contains("Is this sentence correct") && t.contains("The sentence is correct"), "{t}");
+        assert!(!t.contains("I do not see a problem"), "{t}");
     }
 
     #[test]
