@@ -44,6 +44,15 @@ Main-text extraction from web pages, for every language.
 - Forum and Q&A posts marked with schema.org (`DiscussionForumPosting`, `Question`, `Answer`, `Review`) are content.
   Comments inside them stay comments. Replies marked `Comment` next to such a post count as posts (vBulletin).
 - Headings left without text below them are dropped.
+- A learned block model reviews the rules' choice. It is a gradient-boosted tree model (400 trees) over 50
+  language-independent block features: length, link density, tags and flags, position, ancestors, neighbours,
+  the share of letters in the page's main script and word overlap with the rest of the kept text.
+  - Labels: blocks kept by at least 3 of 4 other extractors on Common Crawl pages in all languages
+    (every page of the languages outside the top 30, up to 400 pages of each top-30 language), plus WCXB dev gold.
+  - Kept blocks it scores below 0.2 are dropped, unless the page would come out empty. A page the rules leave
+    empty gets the blocks it scores above 0.7.
+  - The trees are compiled into the Rust core (`src/model_data.rs`); training scripts are in `bench/ml`.
+  - `model=False` (`--no-model`) keeps the rules' choice.
 - Site repeats: in a batch, short blocks found on many pages of the same host are dropped.
 - Fallbacks for pages that would come out empty: short blocks, then hidden text (pages filled by scripts),
   then long link blocks (index pages of blogs and news sites).
@@ -72,12 +81,12 @@ for record_id, url, title, text in elek.extract_warc("file.warc.gz", threads=16,
     ...
 ```
 
-- Options: `markdown`, `listings`, `tables`, `comments`.
+- Options: `markdown`, `listings`, `tables`, `comments`, `model`.
 
 Command line (JSON lines out):
 
 ```
-elek --threads 16 --site-repeats 3 --markdown [--no-listings] [--no-tables] [--comments] file.warc.gz > out.jsonl
+elek --threads 16 --site-repeats 3 --markdown [--no-listings] [--no-tables] [--comments] [--no-model] file.warc.gz > out.jsonl
 ```
 
 ## Benchmarks
@@ -91,16 +100,18 @@ own `evaluate.py` (`bench/wcxb.py`), default settings of each tool:
 
 | | test F1 | dev F1 | ms/page |
 |---|---|---|---|
+| elek | 0.885 | 0.852 | 5–7 |
 | rs-trafilatura | 0.884 | 0.844 | 36–82 |
-| elek | 0.875 | 0.839 | 3–4 |
-| Atlantic-CC extractor | 0.821 | 0.804 | 9–10 |
+| Atlantic-CC extractor | 0.821 | 0.804 | 9–12 |
 | Trafilatura | 0.819 | 0.776 | 102–125 |
 | Resiliparse | 0.791 | 0.771 | 7–8 |
 
-- rs-trafilatura is ahead on collection and documentation pages. elek is ahead on forum and product pages.
+- By page type (test): rs-trafilatura is ahead on collection (0.775 vs 0.613) and documentation pages (0.973 vs 0.933).
+  elek is ahead on forum (0.902 vs 0.787), service, product and listing pages.
+- Boilerplate snippets left in the output (test): elek 0.065, rs-trafilatura 0.099, Atlantic-CC 0.162.
 - rs-trafilatura is by the author of WCXB.
 
-Common Crawl (`bench/cc_compare.py`): 4 WARC files of CC-MAIN-2026-51, 92,381 HTML pages with a page language.
+Common Crawl (`bench/cc_compare.py`): 4 WARC files of CC-MAIN-2026-51, 92,406 HTML pages with a page language.
 The page language is GlotLID v4's best natural-language label on the text of all methods.
 Shares of extracted characters: "repeated" = lines found on 3+ pages, "short" = lines under 5 words without a
 sentence end (menus, link lists), "off-lang" = lines of 20+ letters that GlotLID v4 labels with another natural
@@ -108,15 +119,17 @@ language than the page's (code, tables and numbers are kept and not counted).
 
 | | empty % | chars/page | repeated % | short % | off-lang % | ms/page |
 |---|---|---|---|---|---|---|
-| elek | 5.7 | 2981 | 1.9 | 6.5 | 4.7 | 4.7 |
-| rs-trafilatura | 0.0 | 2847 | 2.8 | 10.5 | 3.9 | 60 |
-| Atlantic-CC extractor | 3.0 | 3722 | 3.7 | 11.0 | 6.6 | 6.2 |
-| Trafilatura, FineWeb-2 settings (`favor_precision=True`) | 9.3 | 2549 | 2.3 | 5.4 | 4.2 | 136 |
-| Resiliparse | 3.8 | 3339 | 3.7 | 11.6 | 5.6 | 5.9 |
+| elek | 1.6 | 2720 | 1.7 | 6.3 | 4.4 | 6.0 |
+| rs-trafilatura | 0.0 | 2847 | 2.8 | 10.5 | 3.9 | 62 |
+| Atlantic-CC extractor | 3.0 | 3721 | 3.7 | 11.0 | 6.6 | 6.3 |
+| Trafilatura, FineWeb-2 settings (`favor_precision=True`) | 9.3 | 2549 | 2.3 | 5.4 | 4.2 | 138 |
+| Resiliparse | 3.8 | 3339 | 3.7 | 11.6 | 5.6 | 6.1 |
 
-- Pages in languages outside the top 30 (3,028 pages): elek 9.2% empty, 5.3% short, 11.6% off-lang;
-  rs-trafilatura 0.1%, 10.5%, 12.8%; Atlantic-CC 4.0%, 10.6%, 14.5%; Trafilatura 11.9%, 6.0%, 10.8%.
-- elek returns more empty pages than rs-trafilatura and the Atlantic-CC extractor. Some are pages with only menus.
+- Pages in languages outside the top 30 (3,043 pages): elek 3.0% empty, 5.5% short, 11.4% off-lang;
+  rs-trafilatura 0.1%, 10.4%, 12.8%; Atlantic-CC 3.9%, 10.6%, 14.5%; Trafilatura 11.8%, 6.0%, 10.7%.
+- rs-trafilatura never returns an empty page. Most of elek's empty pages have only menus and footers.
+- Without the block model (`model=False`), elek has 5.7% empty pages and 2981 chars/page.
+  The model costs about 0.6 ms/page (1.8 vs 2.4 ms/page on one core, same machine and pages).
 - Forum pages (415 pages; posts found by the markup of XenForo, vBulletin, phpBB, Invision, SMF, MyBB, Discuz,
   Discourse or schema.org): share of post sentences kept: elek 0.88, Atlantic-CC 0.86, rs-trafilatura 0.69.
 

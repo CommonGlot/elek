@@ -1,6 +1,6 @@
 //! elek command line: WARC files in, JSON lines out (id, url, title, text).
 //!
-//!   elek [--threads N] [--site-repeats K] [--markdown] [--no-listings] [--no-tables] [--comments] FILE.warc.gz ... > out.jsonl
+//!   elek [--threads N] [--site-repeats K] [--markdown] [--no-listings] [--no-tables] [--comments] [--no-model] FILE.warc.gz ... > out.jsonl
 
 use std::io::{BufWriter, Write};
 
@@ -33,8 +33,9 @@ fn main() {
             "--no-listings" => s.options.listings = false,
             "--no-tables" => s.options.tables = false,
             "--comments" => s.options.comments = true,
+            "--no-model" => s.options.model = false,
             "-h" | "--help" => {
-                eprintln!("elek [--threads N] [--site-repeats K] [--markdown] [--no-listings] [--no-tables] [--comments] FILE.warc.gz ... > out.jsonl");
+                eprintln!("elek [--threads N] [--site-repeats K] [--markdown] [--no-listings] [--no-tables] [--comments] [--no-model] FILE.warc.gz ... > out.jsonl");
                 return;
             }
             _ => files.push(a),

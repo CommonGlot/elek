@@ -114,6 +114,11 @@ pub struct Options {
     pub comments: bool,
     /// repeated items are kept when they hold at least this many times the word units of the good blocks
     pub items_ratio: f32,
+    /// keep the element tree (Page::parents) after extraction, for block features
+    pub keep_tree: bool,
+    /// the learned block model reviews the rules' choice: drops kept blocks it scores below 0.2, and fills
+    /// pages the rules leave empty with blocks it scores above 0.7
+    pub model: bool,
     /// use deferred text (hidden attribute, noscript) when it holds far more good text than the visible page
     pub hidden_dominant: bool,
     /// Markdown output: headings, lists, tables, code blocks; inline code in backticks
@@ -122,7 +127,8 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { good_units: 20.0, short_units: 7.0, max_link_density: 0.5, boiler_units: 40.0, listings: true, tables: true, content_root: true, root_share: 0.75, root_min_units: 2.0, root_purity: 0.3, comments: false, items_ratio: 1.0, hidden_dominant: false, markdown: false }
+        Options { good_units: 20.0, short_units: 7.0, max_link_density: 0.5, boiler_units: 40.0, listings: true, tables: true, content_root: true, root_share: 0.75, root_min_units: 2.0, root_purity: 0.3, comments: false, items_ratio: 1.0,
+            keep_tree: false, model: true, hidden_dominant: false, markdown: false }
     }
 }
 
@@ -830,6 +836,9 @@ pub fn page(html: &str, opt: &Options) -> Page {
             }
         }
     }
+    if opt.model && !p.blocks.is_empty() {
+        review(&mut p);
+    }
     if debug() {
         for b in &p.blocks {
             let t: String = b.text.chars().take(70).collect();
@@ -837,7 +846,9 @@ pub fn page(html: &str, opt: &Options) -> Page {
                 b.link_chars as f32 / b.chars.max(1) as f32, b.boiler, b.strong, b.hidden, b.main, b.comment, t.replace('\n', " "));
         }
     }
-    p.parents = Vec::new();
+    if !opt.keep_tree {
+        p.parents = Vec::new();
+    }
     p
 }
 
@@ -1471,6 +1482,365 @@ fn h(s: &str) -> u64 {
 }
 
 /// Host of a URL (lowercase, without "www."), or "" when there is none.
+
+/// Coarse script of a letter (0 = none): enough to tell a block's script from the page's main script.
+fn script_of(c: char) -> u8 {
+    let u = c as u32;
+    if !c.is_alphabetic() {
+        return 0;
+    }
+    match u {
+        0x0000..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xFF21..=0xFF5A => 1,
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => 2,
+        0x0400..=0x052F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => 3,
+        0x0530..=0x058F => 4,
+        0x0590..=0x05FF => 5,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => 6,
+        0x0700..=0x074F => 7,
+        0x0780..=0x07BF => 8,
+        0x0900..=0x097F => 9,
+        0x0980..=0x09FF => 10,
+        0x0A00..=0x0A7F => 11,
+        0x0A80..=0x0AFF => 12,
+        0x0B00..=0x0B7F => 13,
+        0x0B80..=0x0BFF => 14,
+        0x0C00..=0x0C7F => 15,
+        0x0C80..=0x0CFF => 16,
+        0x0D00..=0x0D7F => 17,
+        0x0D80..=0x0DFF => 18,
+        0x0E00..=0x0E7F => 19,
+        0x0E80..=0x0EFF => 20,
+        0x0F00..=0x0FFF => 21,
+        0x1000..=0x109F => 22,
+        0x10A0..=0x10FF => 23,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => 24,
+        0x1200..=0x139F | 0x2D80..=0x2DDF => 25,
+        0x13A0..=0x13FF => 26,
+        0x1400..=0x167F => 27,
+        0x1780..=0x17FF => 28,
+        0x1800..=0x18AF => 29,
+        0x3040..=0x30FF | 0x31F0..=0x31FF => 30,
+        0x2E80..=0x2FDF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF => 31,
+        _ => 32,
+    }
+}
+
+/// FNV-1a: a fast hash for short keys (word tokens, block texts).
+#[derive(Default)]
+struct Fnv(u64);
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        for &x in bytes {
+            h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = x;
+    }
+}
+type FnvMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<Fnv>>;
+
+fn fnv(bytes: &[u8]) -> u64 {
+    let mut h = Fnv::default();
+    h.write(bytes);
+    h.0
+}
+
+/// Word tokens of a text for the in-page vocabulary feature, as hashes: lowercased words, or single
+/// characters of scripts written without spaces.
+fn tokens(t: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut in_word = false;
+    let mut buf = [0u8; 4];
+    for c in t.chars() {
+        if c.is_alphanumeric() {
+            if matches!(script_of(c), 19 | 20 | 22 | 28 | 30 | 31) {
+                if in_word {
+                    out.push(h);
+                    in_word = false;
+                    h = 0xcbf29ce484222325;
+                }
+                out.push(fnv(c.encode_utf8(&mut buf).as_bytes()));
+            } else {
+                for l in c.to_lowercase() {
+                    for &x in l.encode_utf8(&mut buf).as_bytes() {
+                        h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+                    }
+                }
+                in_word = true;
+            }
+        } else if in_word {
+            out.push(h);
+            in_word = false;
+            h = 0xcbf29ce484222325;
+        }
+    }
+    if in_word {
+        out.push(h);
+    }
+    out
+}
+
+/// Largest f32 that is <= t, so `f <= down(t)` equals `(f as f64) <= t` for every f32 f.
+fn down(t: f64) -> f32 {
+    let x = t as f32;
+    if (x as f64) <= t || x.is_nan() {
+        return x;
+    }
+    if x == 0.0 {
+        return -f32::from_bits(1);
+    }
+    f32::from_bits(if x > 0.0 { x.to_bits() - 1 } else { x.to_bits() + 1 })
+}
+
+/// The block model's nodes in a compact form: (threshold, left, right, feature).
+fn nodes() -> &'static [(f32, i32, i32, u8)] {
+    static N: std::sync::OnceLock<Vec<(f32, i32, i32, u8)>> = std::sync::OnceLock::new();
+    N.get_or_init(|| crate::model_data::NODES.iter().map(|&(a, t, l, r)| (down(t), l, r, a)).collect())
+}
+
+/// Probabilities that blocks are main content, from the block model (src/model_data.rs). It walks
+/// tree by tree over all blocks, so each tree stays in cache.
+pub fn block_probs(fs: &[[f32; NFEAT]]) -> Vec<f32> {
+    use crate::model_data::{LEAVES, ROOTS};
+    let nodes = nodes();
+    let mut raw = vec![0f64; fs.len()];
+    for &root in ROOTS.iter() {
+        for (f, r) in fs.iter().zip(raw.iter_mut()) {
+            let mut k = root;
+            while k >= 0 {
+                let (t, l, rt, a) = nodes[k as usize];
+                k = if f[a as usize] <= t { l } else { rt };
+            }
+            *r += LEAVES[!k as usize];
+        }
+    }
+    raw.iter().map(|&x| (1.0 / (1.0 + (-x).exp())) as f32).collect()
+}
+
+/// Probability that one block is main content.
+pub fn block_prob(f: &[f32; NFEAT]) -> f32 {
+    block_probs(std::slice::from_ref(f))[0]
+}
+
+/// The block model reviews the rules' choice. Kept blocks it scores below 0.2 go, unless that would
+/// empty the page; a page the rules leave empty gets the blocks it scores above 0.7 (each text once).
+fn review(p: &mut Page) {
+    let good: Vec<bool> = p.blocks.iter().map(|b| b.class == Class::Good).collect();
+    // the model only judges the blocks the rules keep, or every block of a page they leave empty
+    let want = if good.iter().any(|&g| g) { good.clone() } else { vec![true; good.len()] };
+    let fs = features_at(p, &want);
+    let probs = block_probs(&fs.iter().map(|x| x.1).collect::<Vec<_>>());
+    let mut pr = vec![0f32; good.len()];
+    for ((i, _), q) in fs.iter().zip(probs) {
+        pr[*i] = q;
+    }
+    let keep: Vec<bool> = good.iter().zip(&pr).map(|(&g, &q)| g && q > 0.2).collect();
+    let keep = if keep.iter().any(|&k| k) {
+        keep
+    } else if good.iter().any(|&g| g) {
+        good
+    } else {
+        let mut seen = HashSet::new();
+        p.blocks.iter().zip(&pr).map(|(b, &q)| q > 0.7 && has_letters(&b.text) && seen.insert(b.text.clone())).collect()
+    };
+    for (b, k) in p.blocks.iter_mut().zip(keep) {
+        b.class = if k { Class::Good } else { Class::Bad };
+    }
+}
+
+/// Number of block features for the learned block model.
+pub const NFEAT: usize = 50;
+
+/// Language-independent features of each block (for training and running a block model):
+/// size, links, punctuation, elek's flags and classes, position, depth, the text share of the
+/// block's ancestors, the neighbours and the page.
+pub fn features(p: &Page) -> Vec<[f32; NFEAT]> {
+    let all = vec![true; p.blocks.len()];
+    features_at(p, &all).into_iter().map(|(_, f)| f).collect()
+}
+
+/// Features of the blocks marked in `want`, as (block index, features).
+fn features_at(p: &Page, want: &[bool]) -> Vec<(usize, [f32; NFEAT])> {
+    let n = p.blocks.len();
+    let ne = p.parents.len();
+    let cls = |c: Class| match c {
+        Class::Bad => 0.0,
+        Class::Short => 1.0,
+        Class::Near => 2.0,
+        Class::Good => 3.0,
+    };
+    let mut depth = vec![0f32; ne];
+    for e in 1..ne {
+        let q = p.parents[e] as usize;
+        depth[e] = if q < e { depth[q] + 1.0 } else { 0.0 };
+    }
+    let mut all = vec![0f32; ne];
+    let mut good = vec![0f32; ne];
+    let mut cnt = vec![0f32; ne];
+    for b in &p.blocks {
+        let mut e = b.elem as usize;
+        while e < ne {
+            all[e] += b.chars as f32;
+            cnt[e] += 1.0;
+            if b.class == Class::Good {
+                good[e] += b.chars as f32;
+            }
+            if e == 0 {
+                break;
+            }
+            e = p.parents[e] as usize;
+        }
+    }
+    let total: f32 = p.blocks.iter().map(|b| b.chars as f32).sum::<f32>().max(1.0);
+    let total_good: f32 = p.blocks.iter().filter(|b| b.class == Class::Good).map(|b| b.chars as f32).sum();
+    let has_main = p.blocks.iter().any(|b| b.main) as u8 as f32;
+    let has_post = p.blocks.iter().any(|b| b.post) as u8 as f32;
+    let max_units = p.blocks.iter().map(|b| b.units).fold(1.0f32, f32::max);
+    let text_hash: Vec<u64> = p.blocks.iter().map(|b| fnv(b.text.as_bytes())).collect();
+    let mut seen: FnvMap<f32> = FnvMap::default();
+    for &h in &text_hash {
+        *seen.entry(h).or_insert(0.0) += 1.0;
+    }
+    // the page's main script (by letters in all blocks) and the vocabulary of the text elek keeps
+    let mut sc = [0f32; 33];
+    for b in &p.blocks {
+        for c in b.text.chars() {
+            sc[script_of(c) as usize] += 1.0;
+        }
+    }
+    sc[0] = 0.0;
+    let main_script = (1..33).max_by(|&a, &b| sc[a].total_cmp(&sc[b])).unwrap_or(1) as u8;
+    let toks: Vec<Vec<u64>> =
+        p.blocks.iter().zip(want).map(|(b, &w)| if w || b.class == Class::Good { tokens(&b.text) } else { Vec::new() }).collect();
+    let mut vocab: FnvMap<f32> = FnvMap::default();
+    for (b, t) in p.blocks.iter().zip(&toks) {
+        if b.class == Class::Good {
+            for &w in t {
+                *vocab.entry(w).or_insert(0.0) += 1.0;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut before = 0f32;
+    for (i, b) in p.blocks.iter().enumerate() {
+        if !want[i] {
+            before += b.chars as f32;
+            continue;
+        }
+        let mut f = [0f32; NFEAT];
+        let (mut punct, mut digit, mut letter, mut upper) = (0f32, 0f32, 0f32, 0f32);
+        for c in b.text.chars() {
+            if c.is_alphabetic() {
+                letter += 1.0;
+                if c.is_uppercase() {
+                    upper += 1.0;
+                }
+            } else if c.is_numeric() {
+                digit += 1.0;
+            } else if matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '।' | '؟' | '۔' | '።' | '෴' | '။' | ',' | '،' | '、' | '，' | ';') {
+                punct += 1.0;
+            }
+        }
+        let ch = b.chars.max(1) as f32;
+        f[0] = match b.kind {
+            Kind::Para => 0.0,
+            Kind::Heading(l) => l as f32,
+            Kind::Item(..) => 7.0,
+            Kind::Pre => 8.0,
+            Kind::Term => 9.0,
+        };
+        f[1] = b.quote as f32;
+        f[2] = b.th as u8 as f32;
+        f[3] = (b.chars as f32 + 1.0).ln();
+        f[4] = b.link_chars as f32 / ch;
+        f[5] = b.units;
+        f[6] = b.boiler as u8 as f32;
+        f[7] = b.main as u8 as f32;
+        f[8] = b.heading as u8 as f32;
+        f[9] = b.pre as u8 as f32;
+        f[10] = b.hidden as u8 as f32;
+        f[11] = b.strong as u8 as f32;
+        f[12] = b.deferred as u8 as f32;
+        f[13] = (b.row > 0) as u8 as f32;
+        f[14] = b.cells as u8 as f32;
+        f[15] = b.comment as u8 as f32;
+        f[16] = b.post as u8 as f32;
+        f[17] = b.citem as u8 as f32;
+        f[18] = cls(b.base);
+        f[19] = cls(b.class);
+        f[20] = b.boil_anc.len() as f32;
+        let e = (b.elem as usize).min(ne.saturating_sub(1));
+        f[21] = depth.get(e).copied().unwrap_or(0.0);
+        f[22] = i as f32 / n.max(1) as f32;
+        f[23] = before / total;
+        before += b.chars as f32;
+        f[24] = punct / b.units.max(1.0);
+        f[25] = digit / ch;
+        f[26] = letter / ch;
+        f[27] = upper / letter.max(1.0);
+        // ancestors 1, 2 and 4 levels up: share of the page's text, share of it that elek keeps, blocks under it
+        let mut a = e;
+        let mut k = 28;
+        for up in [1, 1, 2] {
+            for _ in 0..up {
+                if a > 0 && a < ne {
+                    a = p.parents[a] as usize;
+                }
+            }
+            let aa = a.min(ne.saturating_sub(1));
+            let t = all.get(aa).copied().unwrap_or(0.0);
+            f[k] = t / total;
+            f[k + 1] = good.get(aa).copied().unwrap_or(0.0) / t.max(1.0);
+            f[k + 2] = (cnt.get(aa).copied().unwrap_or(0.0) + 1.0).ln();
+            k += 3;
+        }
+        for (j, d) in [(37usize, -1i64), (40, 1)] {
+            let q = i as i64 + d;
+            if q >= 0 && (q as usize) < n {
+                let o = &p.blocks[q as usize];
+                f[j] = o.units;
+                f[j + 1] = o.link_chars as f32 / o.chars.max(1) as f32;
+                f[j + 2] = cls(o.class);
+            } else {
+                f[j + 2] = -1.0;
+            }
+        }
+        f[43] = (seen[&text_hash[i]] > 1.0) as u8 as f32;
+        f[44] = has_main;
+        f[45] = has_post;
+        f[46] = total_good / total;
+        f[47] = b.units / max_units;
+        let (mut same, mut lett) = (0f32, 0f32);
+        for c in b.text.chars() {
+            let k = script_of(c);
+            if k > 0 {
+                lett += 1.0;
+                same += (k == main_script) as u8 as f32;
+            }
+        }
+        f[48] = if lett > 0.0 { same / lett } else { -1.0 };
+        // share of the block's words found in the text elek keeps elsewhere on the page
+        let t = &toks[i];
+        let mut own: FnvMap<f32> = FnvMap::default();
+        if b.class == Class::Good {
+            for &w in t {
+                *own.entry(w).or_insert(0.0) += 1.0;
+            }
+        }
+        let hit = t.iter().filter(|&&w| vocab.get(&w).copied().unwrap_or(0.0) - own.get(&w).copied().unwrap_or(0.0) > 0.0);
+        f[49] = if t.is_empty() { -1.0 } else { hit.count() as f32 / t.len() as f32 };
+        out.push((i, f));
+    }
+    out
+}
+
 pub fn host(url: &str) -> String {
     let rest = url.split("://").nth(1).unwrap_or("");
     let hp = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -1546,6 +1916,36 @@ mod tests {
         assert!(t.contains("Heading of the story"));
         assert!(!t.contains("About us"));
         assert!(!t.contains("Copyright"));
+    }
+
+    #[test]
+    fn block_model() {
+        // thresholds rounded down to f32 give the same decisions as the f64 ones
+        for t in [0.1f64, -0.1, 1e-35, 0.0, 3.5, 0.046750603243708] {
+            let d = down(t);
+            assert!((d as f64) <= t && (f32::from_bits(d.to_bits().wrapping_add(if d >= 0.0 { 1 } else { u32::MAX })) as f64 > t || d == 0.0));
+        }
+        let html = r#"<body><nav><a href="/">Home</a> <a href="/b">Blog</a></nav><article><h1>A trip to the mountains</h1>
+            <p>We left early in the morning and reached the first hut before noon, tired but happy with the weather.</p>
+            <p>The second day was harder, with snow on the pass and a long way down to the valley on the other side.</p></article>
+            <footer>Copyright 2026 Example. All rights reserved.</footer></body>"#;
+        let on = ex(html);
+        let off = page(html, &Options { model: false, ..Default::default() }).text();
+        for t in [&on, &off] {
+            assert!(t.contains("first hut") && t.contains("snow on the pass"), "{t}");
+            assert!(!t.contains("Copyright"), "{t}");
+        }
+        let p = page(html, &Options { keep_tree: true, model: false, ..Default::default() });
+        let fs = features(&p);
+        assert_eq!(fs.len(), p.blocks.len());
+        let pr = block_probs(&fs);
+        for (b, q) in p.blocks.iter().zip(&pr) {
+            assert!((0.0..=1.0).contains(q));
+            assert!((block_prob(&fs[p.blocks.iter().position(|x| std::ptr::eq(x, b)).unwrap()]) - q).abs() < 1e-6);
+            if b.text.contains("first hut") {
+                assert!(*q > 0.5, "{q}");
+            }
+        }
     }
 
     #[test]

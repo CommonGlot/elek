@@ -2,6 +2,7 @@
 
 pub mod decode;
 pub mod extract;
+mod model_data;
 mod lexbor;
 pub mod warc;
 
@@ -96,12 +97,13 @@ mod python {
     }
 
     /// Settings from the Python arguments.
-    fn settings(site_repeats: usize, markdown: bool, listings: bool, tables: bool, comments: bool) -> Settings {
+    fn settings(site_repeats: usize, markdown: bool, listings: bool, tables: bool, comments: bool, model: bool) -> Settings {
         let mut o = crate::Options::default();
         o.markdown = markdown;
         o.listings = listings;
         o.tables = tables;
         o.comments = comments;
+        o.model = model;
         Settings { options: o, site_repeats, ..Settings::default() }
     }
 
@@ -115,8 +117,9 @@ mod python {
 
     /// Main text of one page (str, or bytes in any encoding).
     /// `markdown=True` keeps the structure: headings, lists, tables, code blocks, math in TeX.
+    /// `model=False` turns off the learned block model and keeps the rules' choice.
     #[pyfunction]
-    #[pyo3(name = "extract", signature = (html, markdown=false, listings=true, tables=true, comments=false))]
+    #[pyo3(name = "extract", signature = (html, markdown=false, listings=true, tables=true, comments=false, model=true))]
     fn py_extract(
         py: Python<'_>,
         html: &Bound<'_, PyAny>,
@@ -124,16 +127,17 @@ mod python {
         listings: bool,
         tables: bool,
         comments: bool,
+        model: bool,
     ) -> PyResult<String> {
         let b = bytes_of(html)?;
-        let o = settings(0, markdown, listings, tables, comments).options;
+        let o = settings(0, markdown, listings, tables, comments, model).options;
         Ok(py.allow_threads(|| crate::extract::page(&crate::decode::to_utf8(&b, None), &o).render(o.markdown)))
     }
 
     /// Main texts of many pages in parallel. With `urls`, blocks repeated on at least
     /// `site_repeats` pages of the same host are dropped.
     #[pyfunction]
-    #[pyo3(name = "extract_batch", signature = (htmls, urls=None, threads=0, site_repeats=0, markdown=false, listings=true, tables=true, comments=false))]
+    #[pyo3(name = "extract_batch", signature = (htmls, urls=None, threads=0, site_repeats=0, markdown=false, listings=true, tables=true, comments=false, model=true))]
     fn py_extract_batch(
         py: Python<'_>,
         htmls: Vec<Bound<'_, PyAny>>,
@@ -144,17 +148,18 @@ mod python {
         listings: bool,
         tables: bool,
         comments: bool,
+        model: bool,
     ) -> PyResult<Vec<String>> {
         let b: Vec<Vec<u8>> = htmls.iter().map(bytes_of).collect::<PyResult<_>>()?;
         let u = urls.unwrap_or_default();
-        let s = settings(site_repeats, markdown, listings, tables, comments);
+        let s = settings(site_repeats, markdown, listings, tables, comments, model);
         let out = py.allow_threads(|| pool(threads, || super::extract_many(&b, &u, &s)));
         Ok(out.into_iter().map(|(_, t)| t).collect())
     }
 
     /// All HTML responses of a WARC file: list of (record_id, url, title, text).
     #[pyfunction]
-    #[pyo3(name = "extract_warc", signature = (path, threads=0, site_repeats=3, markdown=false, listings=true, tables=true, comments=false))]
+    #[pyo3(name = "extract_warc", signature = (path, threads=0, site_repeats=3, markdown=false, listings=true, tables=true, comments=false, model=true))]
     fn py_extract_warc(
         py: Python<'_>,
         path: String,
@@ -164,8 +169,9 @@ mod python {
         listings: bool,
         tables: bool,
         comments: bool,
+        model: bool,
     ) -> PyResult<Vec<(String, String, String, String)>> {
-        let s = settings(site_repeats, markdown, listings, tables, comments);
+        let s = settings(site_repeats, markdown, listings, tables, comments, model);
         let docs = py.allow_threads(|| pool(threads, || super::extract_warc(&path, &s))).map_err(|e| PyIOError::new_err(e.to_string()))?;
         Ok(docs.into_iter().map(|d| (d.id, d.url, d.title, d.text)).collect())
     }
@@ -186,12 +192,24 @@ mod python {
             .collect())
     }
 
+    /// Block features for training a block model: (features, text, elek's class) per block.
+    #[pyfunction]
+    #[pyo3(name = "features")]
+    fn py_features(py: Python<'_>, html: &Bound<'_, PyAny>) -> PyResult<Vec<(Vec<f32>, String, bool)>> {
+        let b = bytes_of(html)?;
+        let o = crate::Options { keep_tree: true, model: false, ..Default::default() };
+        let p = py.allow_threads(|| crate::extract::page(&crate::decode::to_utf8(&b, None), &o));
+        let f = crate::extract::features(&p);
+        Ok(p.blocks.into_iter().zip(f).map(|(x, f)| (f.to_vec(), x.text, x.class == crate::extract::Class::Good)).collect())
+    }
+
     #[pymodule]
     fn _elek(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(py_extract, m)?)?;
         m.add_function(wrap_pyfunction!(py_extract_batch, m)?)?;
         m.add_function(wrap_pyfunction!(py_extract_warc, m)?)?;
         m.add_function(wrap_pyfunction!(py_blocks, m)?)?;
+        m.add_function(wrap_pyfunction!(py_features, m)?)?;
         m.add("__version__", env!("CARGO_PKG_VERSION"))?;
         Ok(())
     }
