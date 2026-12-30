@@ -32,7 +32,8 @@ Main-text extraction from web pages, for every language.
   Share, login and search boxes, bylines, "you may also like" lists and similar chrome names are dropped.
   Page-builder names (`elementor-widget`) and wrapper names do not count as boilerplate; blog post containers
   (`hentry`, `entry-content`) count as content.
-- Hidden text (`hidden`, `d-none`, `sr-only`, `font-size:0` and similar) is dropped. `noscript` text is used only
+- Hidden text (`hidden`, `d-none`, `sr-only`, `font-size:0` and similar) is dropped, except in collapsed panels (tab panels,
+  accordions, collapsed regions), which count as visible. `noscript` text is used only
   when the page is otherwise empty.
 - Not text: ruby annotations (`rt`, `rp`), audio and video fallback text, citation marks (`<sup><a>[1]</a></sup>`),
   icon-font glyphs, zero-width spaces, ad slots (`data-ad`).
@@ -106,7 +107,7 @@ own `evaluate.py` (`bench/wcxb.py`), default settings of each tool:
 
 | | test F1 | dev F1 | ms/page |
 |---|---|---|---|
-| elek | 0.899 | 0.871 | 6.5–7.3 |
+| elek | 0.900 | 0.872 | 6.5–7.4 |
 | rs-trafilatura | 0.884 | 0.844 | 18–27 |
 | Trafilatura | 0.864 | 0.822 | 25–33 |
 | Atlantic-CC extractor | 0.821 | 0.804 | 4.0–5.5 |
@@ -123,7 +124,7 @@ hosts never used in training; tokens per character for scripts without spaces):
 
 | | all | top 30 languages | other languages | zxx (code, data) |
 |---|---|---|---|---|
-| elek | 0.837 | 0.813 | 0.892 | 0.821 |
+| elek | 0.838 | 0.816 | 0.892 | 0.821 |
 | rs-trafilatura | 0.769 | 0.751 | 0.834 | 0.711 |
 | Trafilatura (`include_comments=False`) | 0.741 | 0.733 | 0.794 | 0.673 |
 | Atlantic-CC extractor | 0.736 | 0.716 | 0.794 | 0.704 |

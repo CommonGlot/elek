@@ -169,6 +169,20 @@ const HIDE_CLASSES: &[&str] = &[
     "d-none", "hidden", "hide", "is-hidden", "visually-hidden", "sr-only", "screen-reader-text", "invisible", "u-hidden",
 ];
 
+/// Collapsed panels: tab panels, accordions and collapsed regions hold content a reader opens with one click.
+/// They count as visible; the block models still decide whether their text is content.
+fn collapsed_panel(class: &[u8], role: &[u8]) -> bool {
+    if eq_ci(role, "tabpanel") {
+        return true;
+    }
+    class.split(|c| c.is_ascii_whitespace()).filter(|n| !n.is_empty()).any(|n| {
+        let l = n.to_ascii_lowercase();
+        let w = |p: &str| l.starts_with(p.as_bytes()) || l.ends_with(p.as_bytes());
+        w("tabpanel") || w("tab-pane") || w("tabs-panel") || w("tab-content") || w("tabcontent") || w("accordion") || l == b"collapse"
+            || w("collapsed") || w("panel-collapse")
+    })
+}
+
 fn class_is(s: &[u8], list: &[&str]) -> bool {
     s.split(|c| c.is_ascii_whitespace()).filter(|n| !n.is_empty()).any(|n| list.iter().any(|w| eq_ci(n, w)))
 }
@@ -596,7 +610,9 @@ pub fn page(html: &str, opt: &Options) -> Page {
                     stack.push(Frame { mark: 0, strong: false, eid, deferred: false, comment: false, rt: 0, block: false, boiler: false, main: false, heading: false, pre: false, hidden: false, link: false, skip: false, quote: false, post: false, cin: false, citem: false, bidx: None });
                     continue;
                 }
-                let hidden = hidden || class_is(class, HIDE_CLASSES);
+                let panel = tag != b"noscript" && collapsed_panel(class, role);
+                let hidden = (hidden || class_is(class, HIDE_CLASSES)) && !panel;
+                let deferred = deferred && !panel;
                 // hidden inline text inside visible text (screen-reader labels, hidden MathML copies next to
                 // formula images) is skipped, so the sentence stays whole; other hidden elements are their own
                 // block, so their text keeps the hidden mark (used when the page has nothing visible)
@@ -2335,6 +2351,17 @@ if x:
     fn hidden_text_used_only_when_nothing_else() {
         let html = r#"<body><p>Loading page, please wait.</p><div style="display:none"><p>The festival opens on Friday with music from twelve countries, and the city has prepared three new stages for it.</p></div></body>"#;
         assert!(ex(html).contains("festival"));
+    }
+
+    #[test]
+    fn collapsed_panels_are_visible() {
+        let html = r#"<body><article><h1>Garden shears GL-16</h1><p>Strong shears for hedges and small branches, with long handles made of steel and a soft grip for both hands.</p>
+            <div role="tabpanel" hidden><p>Care: wipe the blades after use, oil the joint once a month and keep the shears in a dry place in winter.</p></div>
+            <div class="accordion-body collapse"><p>Delivery takes three to five working days, and the shears can be collected from the shop in the city centre.</p></div>
+            <div style="display:none"><p>Secret coupon text that the page never shows to anyone who visits it.</p></div></article></body>"#;
+        let t = ex(html);
+        assert!(t.contains("wipe the blades") && t.contains("Delivery takes"), "{t}");
+        assert!(!t.contains("Secret coupon"), "{t}");
     }
 
     #[test]
