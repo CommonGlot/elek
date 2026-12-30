@@ -52,11 +52,12 @@ Main-text extraction from web pages, for every language.
     empty; blocks the rules drop and it scores above 0.9 are added.
   - Second model (400 trees, the first model's decision as one more feature): labels are Claude's block labels
     on the dev split of [elek-bench](https://github.com/CommonGlot/elek-bench) (1,383 pages in
-    all scripts and zxx labels), plus WCXB dev gold. It keeps blocks the rules keep above 0.25 and adds blocks the
+    all scripts and zxx labels) and on 4,800 more Common Crawl pages picked the same way (249 labels, 35 scripts,
+    hosts not in elek-bench), plus WCXB dev gold. It keeps blocks the rules keep above 0.25 and adds blocks the
     rules drop above 0.5. It never adds hidden blocks, strong boilerplate, table rows, comments (unless
     `comments=True`) or table cells when `tables=False`.
   - The trees are compiled into the Rust core (`src/model_data.rs`). Training scripts: `bench/ml` (first model),
-    elek-bench `final_llm.py` (second model).
+    elek-bench `final2_llm.py` (second model).
   - `model=False` (`--no-model`) keeps the rules' choice.
 - Site repeats: in a batch, short blocks found on many pages of the same host are dropped.
 - Fallbacks for pages that would come out empty: short blocks, then hidden text (pages filled by scripts),
@@ -105,7 +106,7 @@ own `evaluate.py` (`bench/wcxb.py`), default settings of each tool:
 
 | | test F1 | dev F1 | ms/page |
 |---|---|---|---|
-| elek | 0.901 | 0.872 | 6.3–7.3 |
+| elek | 0.899 | 0.871 | 6.5–7.3 |
 | rs-trafilatura | 0.884 | 0.844 | 18–27 |
 | Trafilatura | 0.864 | 0.822 | 25–33 |
 | Atlantic-CC extractor | 0.821 | 0.804 | 4.0–5.5 |
@@ -122,13 +123,13 @@ hosts never used in training; tokens per character for scripts without spaces):
 
 | | all | top 30 languages | other languages | zxx (code, data) |
 |---|---|---|---|---|
-| elek | 0.822 | 0.788 | 0.880 | 0.806 |
+| elek | 0.837 | 0.810 | 0.883 | 0.821 |
 | rs-trafilatura | 0.769 | 0.745 | 0.827 | 0.711 |
 | Trafilatura (`include_comments=False`) | 0.741 | 0.730 | 0.785 | 0.673 |
 | Atlantic-CC extractor | 0.736 | 0.718 | 0.776 | 0.704 |
 | Resiliparse | 0.725 | 0.708 | 0.776 | 0.666 |
 
-- The previous elek version scored 0.775 on the same pages.
+- Earlier elek versions scored 0.822 (second model trained on elek-bench dev only) and 0.775 (one block model).
 - Groups of 10–25 pages vary a lot; results per language and script come with `evaluate.py` in elek-bench.
 
 The Common Crawl table below was measured with the previous version (one block model) and older versions of the other tools.
