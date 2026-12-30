@@ -1,5 +1,8 @@
 //! elek: fast main-text extraction from web pages, for every language.
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod decode;
 pub mod extract;
 mod model_data;

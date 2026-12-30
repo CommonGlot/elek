@@ -345,7 +345,7 @@ fn units(text: &str) -> (f32, usize) {
         if w > 0.0 {
             u += w;
             in_word = false;
-        } else if c.is_alphanumeric() {
+        } else if is_alnum(c) {
             if !in_word {
                 u += 1.0;
                 in_word = true;
@@ -358,7 +358,7 @@ fn units(text: &str) -> (f32, usize) {
 }
 
 fn has_letters(text: &str) -> bool {
-    text.chars().any(|c| c.is_alphabetic())
+    text.chars().any(|c| is_alpha(c))
 }
 
 const END: &[char] = &[
@@ -1548,7 +1548,70 @@ fn h(s: &str) -> u64 {
 /// Host of a URL (lowercase, without "www."), or "" when there is none.
 
 /// Coarse script of a letter (0 = none): enough to tell a block's script from the page's main script.
+/// Bit tables over the BMP for char::is_alphabetic and char::is_alphanumeric, and a byte table for script_of:
+/// built once from the same functions, so the answers are identical (the std slow path was ~10% of the time).
+struct CharTabs {
+    alpha: Vec<u64>,
+    alnum: Vec<u64>,
+    script: Vec<u8>,
+}
+
+fn tabs() -> &'static CharTabs {
+    static T: std::sync::OnceLock<CharTabs> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = CharTabs { alpha: vec![0; 1024], alnum: vec![0; 1024], script: vec![0; 65536] };
+        for u in 0..0x10000u32 {
+            if let Some(c) = char::from_u32(u) {
+                if c.is_alphabetic() {
+                    t.alpha[(u >> 6) as usize] |= 1 << (u & 63);
+                }
+                if c.is_alphanumeric() {
+                    t.alnum[(u >> 6) as usize] |= 1 << (u & 63);
+                }
+                t.script[u as usize] = script_of_slow(c);
+            }
+        }
+        t
+    })
+}
+
+#[inline]
+fn is_alpha(c: char) -> bool {
+    let u = c as u32;
+    if u < 0x80 {
+        return c.is_ascii_alphabetic();
+    }
+    if u < 0x10000 {
+        tabs().alpha[(u >> 6) as usize] >> (u & 63) & 1 == 1
+    } else {
+        c.is_alphabetic()
+    }
+}
+
+#[inline]
+fn is_alnum(c: char) -> bool {
+    let u = c as u32;
+    if u < 0x80 {
+        return c.is_ascii_alphanumeric();
+    }
+    if u < 0x10000 {
+        tabs().alnum[(u >> 6) as usize] >> (u & 63) & 1 == 1
+    } else {
+        c.is_alphanumeric()
+    }
+}
+
+#[inline]
 fn script_of(c: char) -> u8 {
+    let u = c as u32;
+    if u < 0x10000 {
+        tabs().script[u as usize]
+    } else {
+        script_of_slow(c)
+    }
+}
+
+fn script_of_slow(c: char) -> u8 {
     let u = c as u32;
     if !c.is_alphabetic() {
         return 0;
@@ -1623,7 +1686,7 @@ fn tokens(t: &str) -> Vec<u64> {
     let mut in_word = false;
     let mut buf = [0u8; 4];
     for c in t.chars() {
-        if c.is_alphanumeric() {
+        if is_alnum(c) {
             if matches!(script_of(c), 19 | 20 | 22 | 28 | 30 | 31) {
                 if in_word {
                     out.push(h);
@@ -1678,15 +1741,29 @@ fn nodes() -> &'static [(f32, i32, i32, u8)] {
 /// Probabilities from a tree model given as compact nodes, leaves and roots. It walks tree by tree over
 /// all blocks, so each tree stays in cache.
 fn tree_probs<const F: usize>(nodes: &[(f32, i32, i32, u8)], leaves: &[f64], roots: &[i32], fs: &[[f32; F]]) -> Vec<f32> {
+    const LANES: usize = 8;
     let mut raw = vec![0f64; fs.len()];
     for &root in roots.iter() {
-        for (f, r) in fs.iter().zip(raw.iter_mut()) {
-            let mut k = root;
-            while k >= 0 {
-                let (t, l, rt, a) = nodes[k as usize];
-                k = if f[a as usize] <= t { l } else { rt };
+        for (fc, rc) in fs.chunks(LANES).zip(raw.chunks_mut(LANES)) {
+            // walk up to 8 blocks through the same tree together, so their memory loads overlap
+            let n = fc.len();
+            let mut k = [root; LANES];
+            let mut live = n;
+            while live > 0 {
+                live = 0;
+                for i in 0..n {
+                    let ki = k[i];
+                    if ki >= 0 {
+                        let (t, l, rt, a) = nodes[ki as usize];
+                        let nk = if fc[i][a as usize] <= t { l } else { rt };
+                        k[i] = nk;
+                        live += (nk >= 0) as usize;
+                    }
+                }
             }
-            *r += leaves[!k as usize];
+            for i in 0..n {
+                rc[i] += leaves[!k[i] as usize];
+            }
         }
     }
     raw.iter().map(|&x| (1.0 / (1.0 + (-x).exp())) as f32).collect()
@@ -1756,7 +1833,12 @@ fn review(p: &mut Page, opt: &Options) {
     // adds blocks the rules drop above 0.5, within the same hard limits (options, hidden, strong boilerplate).
     // Table rows stay only if the first decision kept them; the second model never adds a row.
     let want2: Vec<bool> = (0..good.len()).map(|i| good[i] || keep[i] || allowed_add(&p.blocks[i], opt)).collect();
-    let fa = features_at(p, &want2);
+    // a block's features depend only on the page and the block, not on which blocks are asked for: reuse the
+    // first call's features and compute only the blocks it did not have
+    let need: Vec<bool> = (0..good.len()).map(|i| want2[i] && !want[i]).collect();
+    let extra = if need.iter().any(|&x| x) { features_at(p, &need) } else { Vec::new() };
+    let mut fa: Vec<(usize, [f32; NFEAT])> = fs.iter().filter(|x| want2[x.0]).copied().chain(extra).collect();
+    fa.sort_unstable_by_key(|x| x.0);
     let f2: Vec<[f32; NFEAT2]> = fa.iter().map(|(i, f)| {
         let mut g = [0f32; NFEAT2];
         g[..NFEAT].copy_from_slice(f);
@@ -1876,7 +1958,7 @@ fn features_at(p: &Page, want: &[bool]) -> Vec<(usize, [f32; NFEAT])> {
         let mut f = [0f32; NFEAT];
         let (mut punct, mut digit, mut letter, mut upper) = (0f32, 0f32, 0f32, 0f32);
         for c in b.text.chars() {
-            if c.is_alphabetic() {
+            if is_alpha(c) {
                 letter += 1.0;
                 if c.is_uppercase() {
                     upper += 1.0;

@@ -25,8 +25,9 @@ pyo3 = { version = "0.22.6", features = ["extension-module", "abi3-py39"], optio
 rayon = "1.10"
 encoding_rs = "0.8.35"
 chardetng = "0.1.17"
-flate2 = "1.0.35"
+flate2 = { version = "1.0.35", default-features = false, features = ["zlib-ng"] }
 memchr = "2.7"
+mimalloc = { version = "0.1.43", default-features = false }
 serde_json = "1.0"
 
 [build-dependencies]

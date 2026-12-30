@@ -115,6 +115,8 @@ own `evaluate.py` (`bench/wcxb.py`), default settings of each tool:
 
 - elek's block models are trained with WCXB dev gold, so only the test column is a held-out score.
 - The previous version (one block model) scored 0.885 test at 3.0 ms/page on the same machine.
+- Since 2026-12-30 elek is 1.38x faster on Common Crawl (16 WARC files of CC-MAIN-2026-51, one core each), with the
+  same output byte for byte; the times in these tables are from before.
 - rs-trafilatura is by the author of WCXB.
 
 [elek-bench](https://github.com/CommonGlot/elek-bench), Claude gold: 2,000 pages of 12 other Common Crawl files,
