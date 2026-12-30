@@ -86,6 +86,8 @@ pub struct Page {
     pub blocks: Vec<Block>,
     /// parent of each element, in document order (0 = the document)
     pub parents: Vec<u32>,
+    /// hashed class and id tokens of each element (kept for the block model)
+    pub tokens: Vec<Vec<u32>>,
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +257,49 @@ fn boiler_hit(s: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Class and id tokens of an element, hashed (FNV-1a, 32 bit): split at ASCII characters other than letters and
+/// digits, lowercased, trailing digits removed ("item3" = "item"); any script, 2 to 32 bytes, at most 12.
+fn class_tokens(class: &[u8], id: &[u8]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for t in class.split(|c| c.is_ascii() && !c.is_ascii_alphanumeric()).chain(id.split(|c| c.is_ascii() && !c.is_ascii_alphanumeric())) {
+        let mut n = t.len();
+        while n > 0 && t[n - 1].is_ascii_digit() {
+            n -= 1;
+        }
+        let t = &t[..n];
+        if t.len() < 2 || t.len() > 32 {
+            continue;
+        }
+        let mut h: u32 = 0x811c9dc5;
+        for &c in t {
+            h = (h ^ c.to_ascii_lowercase() as u32).wrapping_mul(0x01000193);
+        }
+        if !out.contains(&h) {
+            out.push(h);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Class and id tokens of a block's element and its ancestors, nearest first (TOKEN_LEVELS levels).
+pub const TOKEN_LEVELS: usize = 8;
+pub fn block_tokens(p: &Page, b: &Block) -> Vec<Vec<u32>> {
+    let ne = p.parents.len();
+    let mut e = (b.elem as usize).min(ne.saturating_sub(1));
+    let mut out = Vec::with_capacity(TOKEN_LEVELS);
+    for _ in 0..TOKEN_LEVELS {
+        out.push(p.tokens.get(e).cloned().unwrap_or_default());
+        if e == 0 || e >= ne {
+            break;
+        }
+        e = p.parents[e] as usize;
+    }
+    out
 }
 
 fn words_hit(s: &[u8], list: &[&str]) -> bool {
@@ -509,6 +554,7 @@ pub fn page(html: &str, opt: &Options) -> Page {
     let (mut rows, mut tables): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
     let mut n_rt: u32 = 0;
     p.parents.push(u32::MAX);
+    p.tokens.push(Vec::new());
     let mut hlevels: Vec<u8> = Vec::new();
     let mut lists: Vec<(bool, u32)> = Vec::new();
     let mut item: Option<Kind> = None;
@@ -564,6 +610,7 @@ pub fn page(html: &str, opt: &Options) -> Page {
                     flush(&mut cur, &d, &boil_open, (rows.last().copied().unwrap_or(0), tables.last().copied().unwrap_or(0)), par, k, &mut p.blocks);
                 }
                 p.parents.push(par);
+                p.tokens.push(if opt.model || opt.keep_tree { class_tokens(class, id) } else { Vec::new() });
                 let eid = (p.parents.len() - 1) as u32;
                 let is_main = tag == b"main" || tag == b"article" || role == b"main" || role == b"article"
                     || class_is(class, CONTENT_CLASSES);
@@ -837,7 +884,7 @@ pub fn page(html: &str, opt: &Options) -> Page {
         }
     }
     if opt.model && !p.blocks.is_empty() {
-        review(&mut p);
+        review(&mut p, opt);
     }
     if debug() {
         for b in &p.blocks {
@@ -848,6 +895,7 @@ pub fn page(html: &str, opt: &Options) -> Page {
     }
     if !opt.keep_tree {
         p.parents = Vec::new();
+        p.tokens = Vec::new();
     }
     p
 }
@@ -1587,6 +1635,12 @@ fn tokens(t: &str) -> Vec<u64> {
     out
 }
 
+/// Learned weight of a class or id token (src/model_data.rs), if the token is known.
+fn token_weight(t: u32) -> Option<f32> {
+    use crate::model_data::TOKW;
+    TOKW.binary_search_by_key(&t, |x| x.0).ok().map(|k| TOKW[k].1)
+}
+
 /// Largest f32 that is <= t, so `f <= down(t)` equals `(f as f64) <= t` for every f32 f.
 fn down(t: f64) -> f32 {
     let x = t as f32;
@@ -1605,23 +1659,40 @@ fn nodes() -> &'static [(f32, i32, i32, u8)] {
     N.get_or_init(|| crate::model_data::NODES.iter().map(|&(a, t, l, r)| (down(t), l, r, a)).collect())
 }
 
-/// Probabilities that blocks are main content, from the block model (src/model_data.rs). It walks
-/// tree by tree over all blocks, so each tree stays in cache.
-pub fn block_probs(fs: &[[f32; NFEAT]]) -> Vec<f32> {
-    use crate::model_data::{LEAVES, ROOTS};
-    let nodes = nodes();
+/// Probabilities from a tree model given as compact nodes, leaves and roots. It walks tree by tree over
+/// all blocks, so each tree stays in cache.
+fn tree_probs<const F: usize>(nodes: &[(f32, i32, i32, u8)], leaves: &[f64], roots: &[i32], fs: &[[f32; F]]) -> Vec<f32> {
     let mut raw = vec![0f64; fs.len()];
-    for &root in ROOTS.iter() {
+    for &root in roots.iter() {
         for (f, r) in fs.iter().zip(raw.iter_mut()) {
             let mut k = root;
             while k >= 0 {
                 let (t, l, rt, a) = nodes[k as usize];
                 k = if f[a as usize] <= t { l } else { rt };
             }
-            *r += LEAVES[!k as usize];
+            *r += leaves[!k as usize];
         }
     }
     raw.iter().map(|&x| (1.0 / (1.0 + (-x).exp())) as f32).collect()
+}
+
+/// Probabilities that blocks are main content, from the block model (src/model_data.rs).
+pub fn block_probs(fs: &[[f32; NFEAT]]) -> Vec<f32> {
+    tree_probs(nodes(), &crate::model_data::LEAVES, &crate::model_data::ROOTS, fs)
+}
+
+/// The second block model's nodes in the compact form.
+fn nodes2() -> &'static [(f32, i32, i32, u8)] {
+    static N: std::sync::OnceLock<Vec<(f32, i32, i32, u8)>> = std::sync::OnceLock::new();
+    N.get_or_init(|| crate::model_data::NODES2.iter().map(|&(a, t, l, r)| (down(t), l, r, a)).collect())
+}
+
+/// Number of features of the second block model: the block features and the first model's decision.
+pub const NFEAT2: usize = NFEAT + 1;
+
+/// Probabilities from the second block model (src/model_data.rs).
+pub fn block_probs2(fs: &[[f32; NFEAT2]]) -> Vec<f32> {
+    tree_probs(nodes2(), &crate::model_data::LEAVES2, &crate::model_data::ROOTS2, fs)
 }
 
 /// Probability that one block is main content.
@@ -1629,12 +1700,17 @@ pub fn block_prob(f: &[f32; NFEAT]) -> f32 {
     block_probs(std::slice::from_ref(f))[0]
 }
 
-/// The block model reviews the rules' choice. Kept blocks it scores below 0.2 go, unless that would
-/// empty the page; a page the rules leave empty gets the blocks it scores above 0.7 (each text once).
-fn review(p: &mut Page) {
+/// The block models review the rules' choice. First model: kept blocks it scores below 0.2 go, unless that would
+/// empty the page; a page the rules leave empty gets the blocks it scores above 0.7. Blocks the rules drop
+/// and the model scores above 0.9 are added, except what options and hard rules remove (table rows, comments
+/// unless asked for, hidden, deferred and strong boilerplate) and short blocks. Each added text is kept once.
+fn review(p: &mut Page, opt: &Options) {
     let good: Vec<bool> = p.blocks.iter().map(|b| b.class == Class::Good).collect();
-    // the model only judges the blocks the rules keep, or every block of a page they leave empty
-    let want = if good.iter().any(|&g| g) { good.clone() } else { vec![true; good.len()] };
+    let empty = !good.iter().any(|&g| g);
+    let cand: Vec<bool> = p.blocks.iter().zip(&good).map(|(b, &g)| {
+        !g && b.row == 0 && !b.hidden && !b.deferred && !b.strong && !(b.comment && !opt.comments) && b.units >= 3.0 && has_letters(&b.text)
+    }).collect();
+    let want: Vec<bool> = good.iter().zip(&cand).map(|(&g, &c)| g || c || empty).collect();
     let fs = features_at(p, &want);
     let probs = block_probs(&fs.iter().map(|x| x.1).collect::<Vec<_>>());
     let mut pr = vec![0f32; good.len()];
@@ -1642,21 +1718,68 @@ fn review(p: &mut Page) {
         pr[*i] = q;
     }
     let keep: Vec<bool> = good.iter().zip(&pr).map(|(&g, &q)| g && q > 0.2).collect();
-    let keep = if keep.iter().any(|&k| k) {
+    let mut keep = if keep.iter().any(|&k| k) {
         keep
     } else if good.iter().any(|&g| g) {
-        good
+        good.clone()
     } else {
         let mut seen = HashSet::new();
         p.blocks.iter().zip(&pr).map(|(b, &q)| q > 0.7 && has_letters(&b.text) && seen.insert(b.text.clone())).collect()
     };
-    for (b, k) in p.blocks.iter_mut().zip(keep) {
+    let mut seen: HashSet<&str> = p.blocks.iter().zip(&keep).filter(|x| *x.1).map(|x| x.0.text.as_str()).collect();
+    let mut add = vec![false; good.len()];
+    for (i, b) in p.blocks.iter().enumerate() {
+        if cand[i] && !keep[i] && pr[i] > 0.9 && seen.insert(b.text.as_str()) {
+            add[i] = true;
+        }
+    }
+    for (k, a) in keep.iter_mut().zip(add) {
+        *k |= a;
+    }
+    // second model: the block features and the first decision. It keeps blocks the rules keep above 0.25 and
+    // adds blocks the rules drop above 0.5, within the same hard limits (options, hidden, strong boilerplate).
+    // Table rows stay only if the first decision kept them; the second model never adds a row.
+    let want2: Vec<bool> = (0..good.len()).map(|i| good[i] || keep[i] || allowed_add(&p.blocks[i], opt)).collect();
+    let fa = features_at(p, &want2);
+    let f2: Vec<[f32; NFEAT2]> = fa.iter().map(|(i, f)| {
+        let mut g = [0f32; NFEAT2];
+        g[..NFEAT].copy_from_slice(f);
+        g[NFEAT] = keep[*i] as u8 as f32;
+        g
+    }).collect();
+    let q2 = block_probs2(&f2);
+    let mut p2 = vec![0f32; good.len()];
+    for ((i, _), q) in fa.iter().zip(q2) {
+        p2[*i] = q;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut fin = vec![false; good.len()];
+    for (i, b) in p.blocks.iter().enumerate() {
+        let allowed = allowed_add(b, opt);
+        let k = if b.table != 0 && !opt.tables { keep[i] } else if keep[i] && b.row > 0 { p2[i] > 0.25 } else if good[i] { b.row == 0 && p2[i] > 0.25 } else { allowed && p2[i] > 0.5 };
+        fin[i] = k && seen.insert(b.text.as_str());
+    }
+    if !fin.iter().any(|&k| k) {
+        // nothing passes: the first decision stands; if that is empty too, the best allowed block above 0.5
+        if keep.iter().any(|&k| k) {
+            fin = keep;
+        } else if let Some(i) = (0..good.len()).filter(|&i| allowed_add(&p.blocks[i], opt) && p2[i] > 0.5).max_by(|&a, &b| p2[a].total_cmp(&p2[b])) {
+            fin[i] = true;
+        }
+    }
+    for (b, k) in p.blocks.iter_mut().zip(fin) {
         b.class = if k { Class::Good } else { Class::Bad };
     }
 }
 
+/// A block the rules dropped that the second block model may add: visible, not strong boilerplate, not a
+/// comment unless comments are asked for, not a table row, not in a table when tables are off, with letters.
+fn allowed_add(b: &Block, opt: &Options) -> bool {
+    !b.hidden && !b.strong && !(b.comment && !opt.comments) && b.row == 0 && (opt.tables || b.table == 0) && has_letters(&b.text)
+}
+
 /// Number of block features for the learned block model.
-pub const NFEAT: usize = 50;
+pub const NFEAT: usize = 55;
 
 /// Language-independent features of each block (for training and running a block model):
 /// size, links, punctuation, elek's flags and classes, position, depth, the text share of the
@@ -1836,6 +1959,37 @@ fn features_at(p: &Page, want: &[bool]) -> Vec<(usize, [f32; NFEAT])> {
         }
         let hit = t.iter().filter(|&&w| vocab.get(&w).copied().unwrap_or(0.0) - own.get(&w).copied().unwrap_or(0.0) > 0.0);
         f[49] = if t.is_empty() { -1.0 } else { hit.count() as f32 / t.len() as f32 };
+        // learned class and id token weights (log-odds of boilerplate) of the element and its ancestors
+        let (mut tmin, mut tmax, mut tsum, mut tnear, mut tn) = (0f32, 0f32, 0f32, 0f32, 0f32);
+        let mut near_done = false;
+        for lv in block_tokens(p, b) {
+            let mut lsum = 0f32;
+            let mut lhit = false;
+            for t in lv {
+                if let Some(w) = token_weight(t) {
+                    if tn == 0.0 {
+                        tmin = w;
+                        tmax = w;
+                    } else {
+                        tmin = tmin.min(w);
+                        tmax = tmax.max(w);
+                    }
+                    tsum += w;
+                    tn += 1.0;
+                    lsum += w;
+                    lhit = true;
+                }
+            }
+            if lhit && !near_done {
+                tnear = lsum;
+                near_done = true;
+            }
+        }
+        f[50] = tmin;
+        f[51] = tmax;
+        f[52] = tsum;
+        f[53] = tnear;
+        f[54] = tn;
         out.push((i, f));
     }
     out

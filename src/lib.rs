@@ -195,12 +195,13 @@ mod python {
     /// Block features for training a block model: (features, text, elek's class) per block.
     #[pyfunction]
     #[pyo3(name = "features")]
-    fn py_features(py: Python<'_>, html: &Bound<'_, PyAny>) -> PyResult<Vec<(Vec<f32>, String, bool)>> {
+    fn py_features(py: Python<'_>, html: &Bound<'_, PyAny>) -> PyResult<Vec<(Vec<f32>, String, bool, Vec<Vec<u32>>)>> {
         let b = bytes_of(html)?;
         let o = crate::Options { keep_tree: true, model: false, ..Default::default() };
         let p = py.allow_threads(|| crate::extract::page(&crate::decode::to_utf8(&b, None), &o));
         let f = crate::extract::features(&p);
-        Ok(p.blocks.into_iter().zip(f).map(|(x, f)| (f.to_vec(), x.text, x.class == crate::extract::Class::Good)).collect())
+        let toks: Vec<Vec<Vec<u32>>> = p.blocks.iter().map(|x| crate::extract::block_tokens(&p, x)).collect();
+        Ok(p.blocks.into_iter().zip(f).zip(toks).map(|((x, f), t)| (f.to_vec(), x.text, x.class == crate::extract::Class::Good, t)).collect())
     }
 
     #[pymodule]

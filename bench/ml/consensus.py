@@ -38,7 +38,7 @@ def work(i):
     outs.append(r["acc"][i])
     outs = [N(o) for o in outs]
     rows = []
-    for f, t, good in elek.features(b):
+    for f, t, good, _tokens in elek.features(b):
         t = N(t)
         if len(t) < 3: v = [-1] * 4
         else: v = [int(t in o) for o in outs]

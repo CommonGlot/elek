@@ -44,14 +44,19 @@ Main-text extraction from web pages, for every language.
 - Forum and Q&A posts marked with schema.org (`DiscussionForumPosting`, `Question`, `Answer`, `Review`) are content.
   Comments inside them stay comments. Replies marked `Comment` next to such a post count as posts (vBulletin).
 - Headings left without text below them are dropped.
-- A learned block model reviews the rules' choice. It is a gradient-boosted tree model (400 trees) over 50
+- Two learned block models review the rules' choice. Both are gradient-boosted tree models over 55
   language-independent block features: length, link density, tags and flags, position, ancestors, neighbours,
   the share of letters in the page's main script and word overlap with the rest of the kept text.
-  - Labels: blocks kept by at least 3 of 4 other extractors on Common Crawl pages in all languages
-    (every page of the languages outside the top 30, up to 400 pages of each top-30 language), plus WCXB dev gold.
-  - Kept blocks it scores below 0.2 are dropped, unless the page would come out empty. A page the rules leave
-    empty gets the blocks it scores above 0.7.
-  - The trees are compiled into the Rust core (`src/model_data.rs`); training scripts are in `bench/ml`.
+  - First model (400 trees): labels are blocks kept by at least 3 of 4 other extractors on Common Crawl pages in all
+    languages, plus WCXB dev gold. Kept blocks it scores below 0.2 are dropped, unless the page would come out
+    empty; blocks the rules drop and it scores above 0.9 are added.
+  - Second model (400 trees, the first model's decision as one more feature): labels are Claude's block labels
+    on the dev split of [elek-bench](https://github.com/CommonGlot/elek-bench) (1,383 pages in
+    all scripts and zxx labels), plus WCXB dev gold. It keeps blocks the rules keep above 0.25 and adds blocks the
+    rules drop above 0.5. It never adds hidden blocks, strong boilerplate, table rows, comments (unless
+    `comments=True`) or table cells when `tables=False`.
+  - The trees are compiled into the Rust core (`src/model_data.rs`). Training scripts: `bench/ml` (first model),
+    elek-bench `final_llm.py` (second model).
   - `model=False` (`--no-model`) keeps the rules' choice.
 - Site repeats: in a batch, short blocks found on many pages of the same host are dropped.
 - Fallbacks for pages that would come out empty: short blocks, then hidden text (pages filled by scripts),
@@ -92,24 +97,41 @@ elek --threads 16 --site-repeats 3 --markdown [--no-listings] [--no-tables] [--c
 ## Benchmarks
 
 Versions: elek 0.1.0, rs-trafilatura 0.1.1, the Atlantic-CC extractor (resiliparse-rs fork, tag `atlantic-cc-v1.0`,
-`main_content=True, preserve_formatting="markdown"`), Resiliparse 0.15.2 (`main_content=True`), Trafilatura 2.0.0.
-Time is CPU per page on one core.
+`main_content=True, preserve_formatting="markdown"`), Resiliparse 2.1.0 (`main_content=True`), Trafilatura 2.4.0.
+Time is CPU per page on one core, all tools on the same machine.
 
 [WCXB](https://huggingface.co/datasets/murrough-foley/web-content-extraction-benchmark), word F1 with the benchmark's
 own `evaluate.py` (`bench/wcxb.py`), default settings of each tool:
 
 | | test F1 | dev F1 | ms/page |
 |---|---|---|---|
-| elek | 0.885 | 0.852 | 5–7 |
-| rs-trafilatura | 0.884 | 0.844 | 36–82 |
-| Atlantic-CC extractor | 0.821 | 0.804 | 9–12 |
-| Trafilatura | 0.819 | 0.776 | 102–125 |
-| Resiliparse | 0.791 | 0.771 | 7–8 |
+| elek | 0.901 | 0.872 | 6.3–7.3 |
+| rs-trafilatura | 0.884 | 0.844 | 18–27 |
+| Trafilatura | 0.864 | 0.822 | 25–33 |
+| Atlantic-CC extractor | 0.821 | 0.804 | 4.0–5.5 |
+| Resiliparse | 0.793 | 0.776 | 2.6–3.7 |
 
-- By page type (test): rs-trafilatura is ahead on collection (0.775 vs 0.613) and documentation pages (0.973 vs 0.933).
-  elek is ahead on forum (0.902 vs 0.787), service, product and listing pages.
-- Boilerplate snippets left in the output (test): elek 0.065, rs-trafilatura 0.099, Atlantic-CC 0.162.
+- elek's block models are trained with WCXB dev gold, so only the test column is a held-out score.
+- The previous version (one block model) scored 0.885 test at 3.0 ms/page on the same machine.
 - rs-trafilatura is by the author of WCXB.
+
+[elek-bench](https://github.com/CommonGlot/elek-bench), Claude gold: 2,000 pages of 12 other Common Crawl files,
+chosen for language diversity (the 30 largest Common Crawl languages, every script, small languages, every zxx label),
+one page per host. Claude (claude-opus-5-6) picked the main-content blocks. Word F1 on the test split (611 pages,
+hosts never used in training; tokens per character for scripts without spaces):
+
+| | all | top 30 languages | other languages | zxx (code, data) |
+|---|---|---|---|---|
+| elek | 0.822 | 0.788 | 0.880 | 0.806 |
+| rs-trafilatura | 0.769 | 0.745 | 0.827 | 0.711 |
+| Trafilatura (`include_comments=False`) | 0.741 | 0.730 | 0.785 | 0.673 |
+| Atlantic-CC extractor | 0.736 | 0.718 | 0.776 | 0.704 |
+| Resiliparse | 0.725 | 0.708 | 0.776 | 0.666 |
+
+- The previous elek version scored 0.775 on the same pages.
+- Groups of 10–25 pages vary a lot; results per language and script come with `evaluate.py` in elek-bench.
+
+The Common Crawl table below was measured with the previous version (one block model) and older versions of the other tools.
 
 Common Crawl (`bench/cc_compare.py`): 4 WARC files of CC-MAIN-2026-51, 92,406 HTML pages with a page language.
 The page language is GlotLID v4's best natural-language label on the text of all methods.
@@ -129,7 +151,6 @@ language than the page's (code, tables and numbers are kept and not counted).
   rs-trafilatura 0.1%, 10.4%, 12.8%; Atlantic-CC 3.9%, 10.6%, 14.5%; Trafilatura 11.8%, 6.0%, 10.7%.
 - rs-trafilatura never returns an empty page. Most of elek's empty pages have only menus and footers.
 - Without the block model (`model=False`), elek has 5.7% empty pages and 2981 chars/page.
-  The model costs about 0.6 ms/page (1.8 vs 2.4 ms/page on one core, same machine and pages).
 - Forum pages (415 pages; posts found by the markup of XenForo, vBulletin, phpBB, Invision, SMF, MyBB, Discuz,
   Discourse or schema.org): share of post sentences kept: elek 0.88, Atlantic-CC 0.86, rs-trafilatura 0.69.
 
