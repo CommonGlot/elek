@@ -57,7 +57,7 @@ Main-text extraction from web pages, for every language.
     rules drop above 0.5. It never adds hidden blocks, strong boilerplate, table rows, comments (unless
     `comments=True`) or table cells when `tables=False`.
   - The trees are compiled into the Rust core (`src/model_data.rs`). Training scripts: `bench/ml` (first model),
-    elek-bench `final2_llm.py` (second model).
+    `bench/ml/train_second.py` (second model).
   - `model=False` (`--no-model`) keeps the rules' choice.
 - Site repeats: in a batch, short blocks found on many pages of the same host are dropped.
 - Fallbacks for pages that would come out empty: short blocks, then hidden text (pages filled by scripts),
@@ -123,11 +123,11 @@ hosts never used in training; tokens per character for scripts without spaces):
 
 | | all | top 30 languages | other languages | zxx (code, data) |
 |---|---|---|---|---|
-| elek | 0.837 | 0.810 | 0.883 | 0.821 |
-| rs-trafilatura | 0.769 | 0.745 | 0.827 | 0.711 |
-| Trafilatura (`include_comments=False`) | 0.741 | 0.730 | 0.785 | 0.673 |
-| Atlantic-CC extractor | 0.736 | 0.718 | 0.776 | 0.704 |
-| Resiliparse | 0.725 | 0.708 | 0.776 | 0.666 |
+| elek | 0.837 | 0.813 | 0.892 | 0.821 |
+| rs-trafilatura | 0.769 | 0.751 | 0.834 | 0.711 |
+| Trafilatura (`include_comments=False`) | 0.741 | 0.733 | 0.794 | 0.673 |
+| Atlantic-CC extractor | 0.736 | 0.716 | 0.794 | 0.704 |
+| Resiliparse | 0.725 | 0.709 | 0.790 | 0.666 |
 
 - Earlier elek versions scored 0.822 (second model trained on elek-bench dev only) and 0.775 (one block model).
 - Groups of 10–25 pages vary a lot; results per language and script come with `evaluate.py` in elek-bench.
